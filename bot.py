@@ -36,7 +36,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.13.1"
+APP_VERSION = "3.14.0"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -671,7 +671,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n单篇帖子最多支持 20 项媒体，超过 10 项会分批发送。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n视频预览本身就是原始文件，不再另外发送一次，处理更快。图片仍会附上原始文件。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -718,7 +718,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n單篇貼文最多支援 20 項媒體，超過 10 項會分批發送。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n影片預覽本身就是原始檔案，不再另外傳送一次，處理更快。圖片仍會附上原檔。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -765,7 +765,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nPosts can contain up to 20 media items. More than 10 are sent in batches.",
+        "recent_updates": f"What's new · {APP_VERSION}\nVideo previews already are the original files, so they are no longer sent a second time and arrive faster. Photos still come with their originals.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -812,7 +812,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n1 件の投稿につき最大 20 点に対応し、10 点を超える場合は分けて送信します。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n動画のプレビューはそのまま元ファイルなので、もう一度送るのをやめて速くなりました。画像には引き続き元ファイルを添付します。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -2525,6 +2525,16 @@ def safe_telegram_description(value: Any) -> str:
 FILE_ID_CACHE_SECONDS = 6 * 60 * 60
 FILE_ID_CACHE_LIMIT = 512
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v"}
+
+
+def original_documents(files: list[Path]) -> list[Path]:
+    """Files worth resending as documents.
+
+    Telegram keeps bot-uploaded videos byte for byte, so a video preview
+    already is the original; only photos (re-encoded for previews) and other
+    files are sent again.
+    """
+    return [path for path in files if path.suffix.lower() not in VIDEO_SUFFIXES]
 
 
 class CachedMedia(NamedTuple):
@@ -6045,7 +6055,7 @@ class Bot:
         if self.usage_preferences(user_id)["originals_enabled"]:
             if entry["documents"] is None:
                 return False  # Originals were switched on meanwhile; fetch them.
-            if not self._deliver_media(chat_id, message_id, user_id, entry["documents"], tweet_id,
+            if entry["documents"] and not self._deliver_media(chat_id, message_id, user_id, entry["documents"], tweet_id,
                                        preview=False, notify_failure=False):
                 return self._cached_failure(chat_id, message_id, user_id, tweet_id, preview=False) != "fallback"
         self.acl.checkpoint_job(chat_id, message_id, "documents")
@@ -6233,20 +6243,23 @@ class Bot:
             if not self.can_process(user_id):
                 return
             originals = self.usage_preferences(user_id)["originals_enabled"]
-            if not originals or self._deliver_media(
-                chat_id, message_id, user_id, files, tweet_id, preview=False, sent_ids=document_ids,
+            # A failed preview leaves no copy of the video, so keep the old
+            # behaviour there and send every file as a document instead.
+            documents = files if not stage and not previews_sent else original_documents(files)
+            if not originals or not documents or self._deliver_media(
+                chat_id, message_id, user_id, documents, tweet_id, preview=False, sent_ids=document_ids,
             ):
                 self.acl.checkpoint_job(chat_id, message_id, "documents")
                 if (cacheable and previews_sent and len(preview_ids) == len(previews)
                         and None not in preview_ids
-                        and (not originals or (len(document_ids) == len(files) and None not in document_ids))):
+                        and (not originals or (len(document_ids) == len(documents) and None not in document_ids))):
                     self.remember_media(tweet_id, {
                         "source_count": len(files),
                         "sensitive": bool(source_sensitive),
                         "previews": [CachedMedia(file_id, path.suffix.lower())
                                      for file_id, path in zip(preview_ids, previews)],
                         "documents": [CachedMedia(file_id, path.suffix.lower())
-                                      for file_id, path in zip(document_ids, files)] if originals else None,
+                                      for file_id, path in zip(document_ids, documents)] if originals else None,
                     })
             if not self.can_process(user_id):
                 return

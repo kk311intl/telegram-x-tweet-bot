@@ -846,15 +846,15 @@ class ReliabilityTests(unittest.TestCase):
             service = bot.Bot(MagicMock(), bot.ACLStore(root / "acl.json", 100))
             service.api.send_documents.side_effect = bot.NetworkTimeout("test")
             tweet = {"id": "123", "text": "test", "media": {"all": [
-                {"type": "video", "url": "https://video.twimg.com/test.mp4"}]}}
+                {"type": "photo", "url": "https://pbs.twimg.com/media/test.jpg"}]}}
             def download(_tweet, destination, **_options):
-                path = destination / "video.mp4"
-                path.write_bytes(b"video")
+                path = destination / "photo.jpg"
+                path.write_bytes(b"photo")
                 return [path], 0
             with patch.object(bot, "TMP_DIR", root), patch.object(bot, "media_disk_available", return_value=True), \
                  patch.object(bot, "fetch_fxtwitter", return_value=tweet), \
                  patch.object(bot, "download_fxtwitter_media", side_effect=download), \
-                 patch.object(bot, "video_dimensions", return_value=(100, 100)):
+                 patch.object(bot, "prepare_image", side_effect=lambda path: path):
                 with self.assertRaises(bot.NetworkTimeout):
                     service.process_url(100, 42, 100, "https://x.com/test/status/123")
             service.api.send_documents.assert_called_once()
@@ -1694,7 +1694,7 @@ with patch.object(config_cli, 'open', side_effect=open_lock, create=True), \\
                 service.process_url(100, 1, 100, "https://x.com/example/status/123")
             fallback.assert_not_called()
             self.assertIn("Example", api.send_previews.call_args.args[2])
-            api.send_documents.assert_called_once_with(100, [media], tweet_id="123")
+            api.send_documents.assert_not_called()
 
     def test_parallel_deadline_keeps_completed_file_and_removes_partial(self):
         import threading
@@ -1786,7 +1786,7 @@ with patch.object(config_cli, 'open', side_effect=open_lock, create=True), \\
             self.assertEqual([call[1]["caption"] for call in calls], ["<b>caption</b>", ""])
             self.assertEqual(calls[1][2][0][0], "X_123_02.gif")
 
-    def test_gif_posts_keep_source_mp4_for_preview_and_document(self):
+    def test_gif_posts_keep_source_mp4_for_preview_without_document(self):
         tweet = {"id": "123", "text": "mixed", "author": {"name": "Example", "screen_name": "example"},
                  "media": {"all": [{"type": kind, "url": f"https://video.twimg.com/{i}.mp4"}
                                     for i, kind in enumerate(("gif", "video"))]}}
@@ -1807,7 +1807,7 @@ with patch.object(config_cli, 'open', side_effect=open_lock, create=True), \\
                     service.process_url(100, 10, 100, "https://x.com/example/status/123")
                 command.assert_not_called()
                 self.assertEqual(api.send_previews.call_args.args[1], files)
-                api.send_documents.assert_called_once_with(100, files, tweet_id="123")
+                api.send_documents.assert_not_called()
                 self.assertFalse(list(Path(directory).glob("*.gif")))
 
     def test_deploy_keeps_config_health_check_inside_rollback_protection(self):
@@ -6471,7 +6471,8 @@ class MediaTests(unittest.TestCase):
             extractor.assert_not_called()
             api.send_previews.assert_called_once()
             self.assertEqual(api.send_previews.call_args.args[1], [media, video])
-            api.send_documents.assert_called_once_with(100, [media, video], tweet_id="123")
+            # The video preview already is the original file.
+            api.send_documents.assert_called_once_with(100, [media], tweet_id="123")
 
     def test_prepare_image_skips_reencoding_when_already_telegram_safe(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -7808,7 +7809,7 @@ class MediaPreferenceTests(unittest.TestCase):
                                                        for o in (True, False) for h in (True, False)):
             with self.subTest(sensitive=sensitive, spoiler=spoiler, originals=originals, holiday=holiday), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
-                media = directory / "video.mp4"
+                media = directory / "photo.jpg"
                 media.write_bytes(b"original")
                 store = bot.ACLStore(directory / "acl.json", 100)
                 if not spoiler:
@@ -7824,9 +7825,10 @@ class MediaPreferenceTests(unittest.TestCase):
                 service = bot.Bot(api, store)
                 self.addCleanup(service.stop)
                 tweet = {"id": "123", "text": "example", "possibly_sensitive": sensitive,
-                         "media": {"all": [{"type": "video", "url": "https://video.twimg.com/source.mp4"}]}}
+                         "media": {"all": [{"type": "photo", "url": "https://pbs.twimg.com/media/source.jpg"}]}}
                 with patch.object(bot, "TMP_DIR", directory), patch.object(bot, "fetch_fxtwitter", return_value=tweet), \
-                     patch.object(bot, "download_fxtwitter_media", return_value=([media], 0)):
+                     patch.object(bot, "download_fxtwitter_media", return_value=([media], 0)), \
+                     patch.object(bot, "prepare_image", side_effect=lambda path: path):
                     service.process_url(*job)
                 self.assertEqual(api.send_previews.call_args.kwargs.get("has_spoiler", False), sensitive and spoiler)
                 if sensitive:
@@ -8423,6 +8425,103 @@ class DeliveryOptimizationTests(unittest.TestCase):
                 self.assertIsInstance(api.send_documents.call_args.args[1][0], Path)
             store.set_quota(300, 0)
             self.assertFalse(service.can_process(300))
+
+    def test_original_documents_skip_videos_only(self):
+        paths = [Path("a.jpg"), Path("b.MP4"), Path("c.mov"), Path("d.m4v"), Path("e.png"), Path("f.gif")]
+        self.assertEqual(bot.original_documents(paths), [Path("a.jpg"), Path("e.png"), Path("f.gif")])
+
+    def test_video_originals_are_not_uploaded_twice_fresh_or_cached(self):
+        def sent(kind_for):
+            def send(_chat, batch, *args, **options):
+                results = []
+                for index, path in enumerate(batch):
+                    kind = kind_for(path)
+                    file_id = {"file_id": f"{kind}-{index}"}
+                    results.append({"message_id": index + 1, kind: [file_id] if kind == "photo" else file_id})
+                return results
+            return send
+
+        preview_kind = sent(lambda path: "video" if path.suffix == ".mp4" else "photo")
+        cases = (
+            ("video only", [("video", "mp4")], 0),
+            ("mixed", [("photo", "jpg"), ("video", "mp4")], 1),
+        )
+        for name, media, document_count in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(bot, "media_disk_available", return_value=True):
+                root = Path(folder)
+                store = bot.ACLStore(root / "acl.json", 100)
+                store.add(200)
+                store.add(300)
+                tweet = {"id": "123", "text": "example", "media": {"all": [
+                    {"type": kind, "url": f"https://video.twimg.com/{index}.{suffix}"}
+                    for index, (kind, suffix) in enumerate(media)]}}
+                downloads = []
+
+                def download(_tweet, directory, **_options):
+                    paths = [directory / f"fxtwitter_{index}.{suffix}" for index, (_kind, suffix) in enumerate(media)]
+                    for path in paths:
+                        path.write_bytes(path.name.encode())
+                    downloads.append(paths)
+                    return paths, 0
+
+                api = MagicMock()
+                api.send_previews.side_effect = preview_kind
+                api.send_documents.side_effect = sent(lambda _path: "document")
+                service = bot.Bot(api, store)
+                self.addCleanup(service.stop)
+                with patch.object(bot, "TMP_DIR", root), patch.object(bot, "fetch_fxtwitter", return_value=tweet), \
+                     patch.object(bot, "download_fxtwitter_media", side_effect=download), \
+                     patch.object(bot, "prepare_image", side_effect=lambda path: path), \
+                     patch.object(bot, "download_media", return_value=([], "", False)), \
+                     patch.object(bot, "run_command") as command, \
+                     patch.object(bot, "video_dimensions", return_value=(100, 100)):
+                    store.data["pending_jobs"]["200:1"] = [200, 1, 200, "https://x.com/example/status/123"]
+                    service.process_url(200, 1, 200, "https://x.com/example/status/123")
+                    self.assertEqual(api.send_previews.call_args.args[1], downloads[0])
+                    if document_count:
+                        api.send_documents.assert_called_once_with(200, downloads[0][:1], tweet_id="123")
+                    else:
+                        api.send_documents.assert_not_called()
+                    self.assertEqual(store.job_stage(200, 1), "documents")
+                    self.assertEqual(len(service.media_cache["123"]["documents"]), document_count)
+
+                    api.reset_mock()
+                    service.process_url(300, 2, 300, "https://x.com/example/status/123")
+                    self.assertEqual(len(downloads), 1)
+                    self.assertTrue(all(isinstance(item, bot.CachedMedia)
+                                        for item in api.send_previews.call_args.args[1]))
+                    if document_count:
+                        self.assertEqual(api.send_documents.call_args.args[1],
+                                         [bot.CachedMedia("document-0", ".jpg")])
+                    else:
+                        api.send_documents.assert_not_called()
+                    api.send_message.assert_not_called()
+                command.assert_not_called()
+
+    def test_failed_preview_still_sends_video_as_document(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(bot, "media_disk_available", return_value=True):
+            root = Path(folder)
+            store = bot.ACLStore(root / "acl.json", 100)
+            photo, video = root / "photo.jpg", root / "video.mp4"
+            for path in (photo, video):
+                path.write_bytes(path.name.encode())
+            tweet = {"id": "123", "text": "example", "media": {"all": [
+                {"type": "photo", "url": "https://pbs.twimg.com/photo.jpg"},
+                {"type": "video", "url": "https://video.twimg.com/video.mp4"}]}}
+            api = MagicMock()
+            api.send_previews.side_effect = RuntimeError("rejected")
+            service = bot.Bot(api, store)
+            self.addCleanup(service.stop)
+            with patch.object(bot, "TMP_DIR", root), patch.object(bot, "fetch_fxtwitter", return_value=tweet), \
+                 patch.object(bot, "download_fxtwitter_media", return_value=([photo, video], 0)), \
+                 patch.object(bot, "prepare_image", side_effect=lambda path: path), \
+                 patch.object(bot, "download_media", return_value=([], "", False)), \
+                 patch.object(bot, "run_command") as command, \
+                 self.assertLogs(bot.LOG, level="ERROR"):
+                service.process_url(100, 1, 100, "https://x.com/example/status/123")
+            api.send_documents.assert_called_once_with(100, [photo, video], tweet_id="123")
+            command.assert_not_called()
 
 
 if __name__ == "__main__":
