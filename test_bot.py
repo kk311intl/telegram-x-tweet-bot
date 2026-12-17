@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import atexit
 import json
 import io
 import os
@@ -16,9 +17,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
 
+# Keep tests away from a live installation on the same host.
+TEST_ROOT = Path(tempfile.mkdtemp(prefix="x-tweet-bot-tests-"))
+atexit.register(shutil.rmtree, TEST_ROOT, ignore_errors=True)
+os.environ["STATE_DIR"] = str(TEST_ROOT / "state")
+
 import bot
 import video_downloader
 import config_cli
+
+config_cli.ENV_PATH = TEST_ROOT / "x-tweet-telegram-bot.env"
+config_cli.STATE_PATH = bot.ACL_PATH
+config_cli.COOKIE_PATH = bot.COOKIES_PATH
+config_cli.COOKIE_ALERT_PATH = bot.COOKIE_ALERT_PATH
+bot.CONTROL_PATH = config_cli.CONTROL_PATH = TEST_ROOT / "control.json"
 
 
 @contextmanager
