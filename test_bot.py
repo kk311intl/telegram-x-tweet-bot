@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import wait
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +32,13 @@ config_cli.STATE_PATH = bot.ACL_PATH
 config_cli.COOKIE_PATH = bot.COOKIES_PATH
 config_cli.COOKIE_ALERT_PATH = bot.COOKIE_ALERT_PATH
 bot.CONTROL_PATH = config_cli.CONTROL_PATH = TEST_ROOT / "control.json"
+
+
+def wait_for_inline_idle(service, timeout: float = 5) -> None:
+    with service.inline_futures_lock:
+        futures = set(service.inline_futures)
+    if futures:
+        wait(futures, timeout=timeout)
 
 
 @contextmanager
@@ -333,8 +341,9 @@ class WorkflowTests(unittest.TestCase):
             with patch.object(bot.time, "monotonic", return_value=96):
                 self.assertEqual(bot.media_http_timeout(), (2, 2))
             with patch.object(bot.time, "monotonic", return_value=101), \
-                 patch.object(bot, "http_session") as session, patch.object(bot.LOG, "exception"):
+                 patch.object(bot, "http_session") as session, patch.object(bot.LOG, "exception") as exception:
                 self.assertIsNone(bot.fetch_fxtwitter("https://x.com/example/status/123"))
+                exception.assert_called_once_with("FxTwitter fallback failed")
                 self.assertEqual(bot.fetch_tweet_text("https://x.com/example/status/123"), ("", "", ""))
                 session.return_value.get.assert_not_called()
         finally:
@@ -2208,7 +2217,6 @@ printf 'restored\\n'
                 self.assertNotIn("nav:usercontrols", str(bot.user_menu_keyboard(False)))
                 for keyboard in (bot.owner_keyboard(), bot.start_keyboard(language, False, True), bot.cookie_menu_keyboard()):
                     self.assertEqual(json.loads(bot.keyboard_json(keyboard)), keyboard)
-                self.assertEqual(json.loads(bot.keyboard_json(bot.remove_keyboard())), bot.remove_keyboard())
                 api = bot.TelegramAPI("YOUR_API_TOKEN")
                 api.call = MagicMock()
                 api.send_message(100, "menu", reply_markup=original)
@@ -2233,28 +2241,6 @@ printf 'restored\\n'
                 self.assertEqual([row["user_id"] for row in store.pending()], [200])
                 self.assertEqual(store.language(100), "ja")
                 self.assertEqual(bot.ACLStore(path).pending(), store.pending())
-
-    def test_legacy_acl_user_lists_reject_implicit_id_coercion(self):
-        for field in ("allowed_user_ids", "banned_user_ids"):
-            for values in ("123", {"200": True}, [True], [200.5], [{}]):
-                with self.subTest(field=field, values=values), self.assertRaises(ValueError):
-                    store = bot.ACLStore.__new__(bot.ACLStore)
-                    store._apply_state({field: values}, 1)
-        store = bot.ACLStore.__new__(bot.ACLStore)
-        store._apply_state({"allowed_user_ids": [200, "201"], "banned_user_ids": ["300"]}, 1)
-        self.assertEqual((store.quota(200), store.quota(201), store.quota(300)),
-                         (bot.DEFAULT_DAILY_LIMIT, bot.DEFAULT_DAILY_LIMIT, -1))
-
-    def test_legacy_daily_limits_are_validated_before_state_is_applied(self):
-        for limit in (False, True, 50.5, -1, bot.MAX_DAILY_LIMIT + 1, "", "invalid"):
-            with self.subTest(limit=limit), self.assertRaises(ValueError):
-                store = bot.ACLStore.__new__(bot.ACLStore)
-                store._apply_state({"allowed_user_ids": [200], "users": {"200": {"daily_limit": limit}}}, 1)
-        for limit, expected in ((None, None), (0, None), ("0", None), (50, 50), ("50", 50)):
-            with self.subTest(limit=limit):
-                store = bot.ACLStore.__new__(bot.ACLStore)
-                store._apply_state({"allowed_user_ids": [200], "users": {"200": {"daily_limit": limit}}}, 1)
-                self.assertEqual(store.quota(200), expected)
 
     def test_help_has_feedback_and_back_without_credit_in_every_language(self):
         with patch.object(bot, "OWNER_CONTACT_URL", "https://example.com/contact"):
@@ -2302,13 +2288,14 @@ printf 'restored\\n'
     def test_unavailable_post_does_not_log_raw_extractor_output(self):
         marker = "PRIVATE_COOKIE_VALUE"
         with tempfile.TemporaryDirectory() as directory, patch.object(bot, "TMP_DIR", Path(directory)), \
-             patch.object(bot, "fetch_fxtwitter", return_value=None), \
+             patch.object(bot, "fetch_fxtwitter", return_value=None) as fetch, \
              patch.object(bot, "fetch_tweet_text", return_value=("", "", "")), \
              patch.object(bot, "download_media", return_value=([], "", False)):
             store = bot.ACLStore(Path(directory) / "acl.json", 100)
             service = bot.Bot(MagicMock(), store)
             with self.assertLogs(bot.LOG, level="WARNING") as logs:
                 service.process_url(100, 1, 100, "https://x.com/example/status/123")
+            fetch.assert_called_once()  # no second round of post sources after extraction
             self.assertNotIn(marker, " ".join(logs.output))
             self.assertEqual(service.api.send_message.call_args.args[1], bot.public_text("zh", "post_unavailable"))
             service.inline_executor.shutdown(wait=True)
@@ -2697,7 +2684,7 @@ printf 'restored\\n'
                 self.assertLessEqual(len(button["callback_data"].encode()), 64)
 
     def test_invalid_acl_booleans_are_rejected_and_valid_backup_is_used(self):
-        for setting in ("external_access_enabled", "ordinary_user_cookies_enabled", "auto_approve_enabled", "debug_mode"):
+        for setting in ("external_access_enabled", "ordinary_user_cookies_enabled", "auto_approve_enabled"):
             for value in ("false", 0, 1, None, [], {}):
                 with self.subTest(setting=setting, value=value):
                     store = bot.ACLStore.__new__(bot.ACLStore)
@@ -3369,6 +3356,10 @@ test "$(umask)" = 0077
                 self.assertEqual([(item["type"], item["width"], item["duration"]) for item in media],
                                  [("video", 720, 9)])
                 self.assertEqual(bot.inline_thumbnail_url(media[0]), "https://pbs.twimg.com/thumb.jpg")
+        with bot.language_scope("en"):
+            self.assertIn("Method: vxTwitter Inline", bot.inline_caption("a", "", "t", "", True, "vxTwitter"))
+            self.assertIn("Method: FxTwitter Inline", bot.inline_caption("a", "", "t", "", True))
+            self.assertNotIn("Inline", bot.inline_caption("a", "", "t", "", False, "vxTwitter"))
 
     def test_vxtwitter_photos_and_invalid_payloads(self):
         tweet = bot.vxtwitter_to_fxtwitter({
@@ -3537,7 +3528,6 @@ class ACLTests(unittest.TestCase):
                 self.assertEqual(store.data[key], before[key])
             reloaded = bot.ACLStore(path, 100)
             normalized = json.loads(json.dumps(store.data))
-            normalized["users"]["100"].setdefault("debug_mode", False)
             self.assertEqual(reloaded.data, normalized)
             reloaded.add(700)
             self.assertEqual(reloaded.quota(700), 777)
@@ -3744,32 +3734,6 @@ class ACLTests(unittest.TestCase):
             self.assertEqual(persisted["owner_id"], 100)
             self.assertNotIn("allowed_user_ids", persisted)
             self.assertNotIn("banned_user_ids", persisted)
-
-    def test_legacy_access_lists_migrate_to_unified_quota(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "acl.json"
-            path.write_text(json.dumps({
-                "owner_id": 100,
-                "allowed_user_ids": [200, 201],
-                "banned_user_ids": [300],
-                "users": {
-                    "200": {"user_id": 200, "daily_limit": 50},
-                    "201": {"user_id": 201, "daily_limit": 0},
-                    "300": {"user_id": 300, "daily_limit": 50},
-                    "400": {"user_id": 400, "daily_limit": 50},
-                },
-            }), encoding="utf-8")
-
-            store = bot.ACLStore(path, 100)
-
-            self.assertEqual(store.quota(200), 50)
-            self.assertIsNone(store.quota(201))
-            self.assertEqual(store.quota(300), -1)
-            self.assertEqual(store.quota(400), 0)
-            persisted = json.loads(path.read_text(encoding="utf-8"))
-            self.assertNotIn("allowed_user_ids", persisted)
-            self.assertNotIn("banned_user_ids", persisted)
-            self.assertNotIn("daily_limit", persisted["users"]["200"])
 
     def test_claim_requires_matching_code(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -5685,7 +5649,6 @@ class MenuTests(unittest.TestCase):
                     "text": "/start",
                 }
             })
-            api.remove_reply_keyboard.assert_not_called()
             self.assertEqual(
                 api.send_message.call_args.args[3],
                 bot.start_keyboard("zh", True, True),
@@ -7126,7 +7089,7 @@ class InlineQueryTests(unittest.TestCase):
             service.handle_inline_query(update)
             update["id"] = "query-2"
             service.handle_inline_query(update)
-            service.wait_for_inline_idle()
+            wait_for_inline_idle(service)
             record = next(item for item in store.records() if item["user_id"] == 200)
             self.assertEqual(record["usage_count"], 1)
             self.assertEqual(api.answer_inline_query.call_count, 2)
@@ -7146,10 +7109,10 @@ class InlineQueryTests(unittest.TestCase):
                 "query": "https://x.com/example/status/123",
             }
             service.handle_inline_query(update)
-            service.wait_for_inline_idle()
+            wait_for_inline_idle(service)
             update["id"] = "query-2"
             service.handle_inline_query(update)
-            service.wait_for_inline_idle()
+            wait_for_inline_idle(service)
 
             builder.assert_called_once()
             self.assertEqual(api.answer_inline_query.call_count, 2)
@@ -7193,7 +7156,7 @@ class InlineQueryTests(unittest.TestCase):
                 "from": {"id": 300},
                 "query": "https://x.com/example/status/123",
             })
-            service.wait_for_inline_idle()
+            wait_for_inline_idle(service)
             self.assertEqual(api.answer_inline_query.call_args_list[0].args[1], [])
             builder.assert_called_once()
 
@@ -7216,7 +7179,7 @@ class InlineQueryTests(unittest.TestCase):
                 "from": {"id": 200},
                 "query": "https://x.com/example/status/123",
             })
-            service.wait_for_inline_idle()
+            wait_for_inline_idle(service)
             api.answer_inline_query.assert_called_once_with("query-video", [result])
 
 
@@ -7528,21 +7491,16 @@ class PublicReleaseLanguageTests(unittest.TestCase):
             self.assertEqual([store.language(user_id) for user_id in (100, 200, 300)], ["zh"] * 3)
             self.assertFalse(hasattr(bot, "OWNER_LANGUAGE"))
 
-    def test_legacy_mode_flags_no_longer_change_admin_access_or_regular_user_access(self):
+    def test_paused_external_access_still_serves_admins_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "acl.json"
             path.write_text(json.dumps({"owner_id": 100, "external_access_enabled": False,
-                "users": {"100": {"quota": None, "management_mode": False},
-                          "200": {"quota": None, "management_mode": False},
-                          "300": {"quota": 75, "management_mode": True}}}), encoding="utf-8")
+                "users": {"100": {"quota": None}, "200": {"quota": None},
+                          "300": {"quota": 75}}}), encoding="utf-8")
             before = path.read_bytes()
             bot.ACLStore.read_access_snapshot(path)
             self.assertEqual(path.read_bytes(), before)
             store = bot.ACLStore(path, 100)
-            persisted = json.loads(path.read_text(encoding="utf-8"))
-            self.assertTrue(all("management_mode" not in row for row in persisted["users"].values()))
-            self.assertTrue(all("management_mode" not in row for row in store.data["users"].values()))
-            self.assertFalse(hasattr(store, "toggle_management_mode"))
             api = MagicMock()
             service = bot.Bot(api, store)
             self.assertTrue(service.can_process(100))
@@ -8017,80 +7975,6 @@ class MediaPreferenceTests(unittest.TestCase):
                 self.assertEqual([call.args[1][0]["covered"] for call in responses], [True, False, True])
 
 
-class UsageSettingsRolloutTests(unittest.TestCase):
-    def test_rollout_is_per_actor_and_does_not_change_existing_preferences(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.object(bot, "USAGE_SETTINGS_USER_IDS", {100, 200}):
-            store = bot.ACLStore(Path(temporary) / "acl.json", 100)
-            store.add(200)
-            store.set_quota(300, None)
-            store.toggle_media_preference(300, "originals_enabled")
-            service = bot.Bot(MagicMock(), store)
-            self.addCleanup(service.stop)
-            for language in bot.PUBLIC_TEXT:
-                for user_id in (100, 200, 300):
-                    store.set_language(user_id, language)
-                    with bot.language_scope(language, user_id):
-                        self.assertEqual(bot.usage_settings_enabled(), user_id in {100, 200})
-                        self.assertEqual(len(bot.public_help_keyboard(language)["inline_keyboard"]),
-                                         1 if user_id == 300 else 3)
-                        if user_id == 300:
-                            self.assertEqual(bot.admin_text("help"), bot.LEGACY_HELP_TITLES[language])
-                            self.assertEqual(bot.public_help_text(language).splitlines()[0], bot.LEGACY_HELP_TITLES[language])
-                            with bot.language_scope("en"):
-                                self.assertFalse(bot.usage_settings_enabled())
-                    before = store.media_preferences(user_id)
-                    service.handle_callback({"id": "rollout", "from": {"id": user_id},
-                        "data": "public:holiday_enabled", "message": {"message_id": 5, "chat": {"id": user_id}}})
-                    after = store.media_preferences(user_id)
-                    self.assertEqual(after["holiday_enabled"], before["holiday_enabled"] if user_id == 300 else not before["holiday_enabled"])
-                    if user_id == 300:
-                        self.assertEqual(service.usage_preferences(user_id),
-                                         {"tweet_link_enabled": True, "spoiler_enabled": False, "originals_enabled": True, "holiday_enabled": False})
-                        service.handle_callback({"id": "updates", "from": {"id": user_id}, "data": "public:updates",
-                            "message": {"message_id": 5, "chat": {"id": user_id}}})
-                        self.assertEqual(service.api.edit_message.call_args.args[2].splitlines()[0], bot.LEGACY_HELP_TITLES[language])
-                        self.assertEqual(store.media_preferences(user_id), before)
-            self.assertEqual(bot.CURRENT_USER_ID.get(), 0)
-            self.assertEqual((store.quota(200), store.quota(300)), (50, None))
-
-    def test_excluded_user_keeps_original_media_and_inline_without_sensitive_reaction(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.object(bot, "USAGE_SETTINGS_USER_IDS", {100}):
-            directory = Path(temporary)
-            media = directory / "photo.jpg"
-            media.write_bytes(b"source")
-            store = bot.ACLStore(directory / "acl.json", 100)
-            store.add(200)
-            store.toggle_media_preference(200, "originals_enabled")
-            api = MagicMock()
-            api.send_previews.return_value = [{"message_id": 99}]
-            service = bot.Bot(api, store)
-            self.addCleanup(service.stop)
-            tweet = {"id": "123", "text": "example", "possibly_sensitive": True,
-                     "media": {"all": [{"type": "photo", "url": "https://pbs.twimg.com/media/source.jpg"}]}}
-            with patch.object(bot, "TMP_DIR", directory), patch.object(bot, "fetch_fxtwitter", return_value=tweet), \
-                 patch.object(bot, "download_fxtwitter_media", return_value=([media], 0)):
-                service.process_url(200, 7, 200, "https://x.com/example/status/123")
-                service._process_inline_query("excluded", "https://x.com/example/status/123", False, 200)
-            self.assertFalse(api.send_previews.call_args.kwargs.get("has_spoiler", False))
-            api.set_reaction.assert_not_called()
-            api.send_documents.assert_called_once_with(200, [media], tweet_id="123")
-            self.assertEqual(api.answer_inline_query.call_args.args[1][0]["type"], "photo")
-
-    def test_only_trial_accounts_get_holiday_input_reactions(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.object(bot, "USAGE_SETTINGS_USER_IDS", {100, 200}):
-            store = bot.ACLStore(Path(temporary) / "acl.json", 100)
-            store.add(200)
-            store.add(300)
-            service = bot.Bot(MagicMock(), store)
-            self.addCleanup(service.stop)
-            instant = datetime.fromisoformat("2026-12-25T00:00:00+00:00").timestamp()
-            with patch.object(bot.time, "time", return_value=instant), patch.object(bot, "media_disk_available", return_value=True):
-                for user_id in (100, 200, 300):
-                    service.handle_update({"message": {"message_id": 42, "from": {"id": user_id},
-                        "chat": {"id": user_id}, "text": "https://x.com/example/status/123"}})
-                    service.api.set_reaction.assert_called_with(user_id, 42, "👀" if user_id == 300 else "🎄")
-
-
 class InputURLTests(unittest.TestCase):
     def test_only_first_post_id_is_kept_and_all_suffixes_are_dropped(self):
         expected = "https://x.com/example/status/123"
@@ -8129,7 +8013,7 @@ class InputURLTests(unittest.TestCase):
             with patch.object(bot, "build_inline_results", return_value=[]) as build:
                 service.handle_inline_query({"id": "url-test", "from": {"id": 100},
                     "query": canonical + "/photo/1?s=46&t=tracking"})
-                service.wait_for_inline_idle(3)
+                wait_for_inline_idle(service, 3)
                 self.assertEqual(build.call_args.args[0], canonical)
 
 

@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
@@ -36,7 +36,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.2"
+APP_VERSION = "3.14.3"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -58,32 +58,17 @@ ENV_OWNER_ID = env_int("OWNER_USER_ID", 0, 0, (1 << 52) - 1)
 BOOTSTRAP_CODE = os.environ.get("BOOTSTRAP_CODE", "").strip()
 OWNER_CONTACT_URL = os.environ.get("OWNER_CONTACT_URL", "").strip()
 CURRENT_LANGUAGE: ContextVar[str] = ContextVar("current_language", default="zh")
-CURRENT_USER_ID: ContextVar[int] = ContextVar("current_user_id", default=0)
-USAGE_SETTINGS_USER_IDS = frozenset(
-    int(item.strip()) for item in os.environ.get("USAGE_SETTINGS_USER_IDS", "").split(",") if item.strip()
-)
-if any(not 0 < user_id < (1 << 52) for user_id in USAGE_SETTINGS_USER_IDS):
-    raise ValueError("USAGE_SETTINGS_USER_IDS must contain valid Telegram user IDs")
-
-
-def usage_settings_enabled(user_id: int | None = None) -> bool:
-    return not USAGE_SETTINGS_USER_IDS or (CURRENT_USER_ID.get() if user_id is None else user_id) in USAGE_SETTINGS_USER_IDS
-
-
 def ui_language() -> str:
     return CURRENT_LANGUAGE.get()
 
 
 @contextmanager
-def language_scope(language: str, user_id: int | None = None):
+def language_scope(language: str):
     token = CURRENT_LANGUAGE.set(language if language in PUBLIC_TEXT else "zh")
-    user_token = CURRENT_USER_ID.set(user_id) if user_id is not None else None
     try:
         yield
     finally:
         CURRENT_LANGUAGE.reset(token)
-        if user_token is not None:
-            CURRENT_USER_ID.reset(user_token)
 
 
 BOT_TIMEZONE_NAME = os.environ.get("BOT_TIMEZONE", "UTC").strip()
@@ -847,22 +832,14 @@ PUBLIC_TEXT = {
 }
 
 
-LEGACY_HELP_TITLES = {"zh-cn": "使用说明", "zh": "使用說明", "en": "How to use", "ja": "使い方"}
-
-
 def public_text(language: str, key: str, **values: Any) -> str:
     selected = language if language in PUBLIC_TEXT else "zh"
-    if not usage_settings_enabled():
-        if key == "help_menu":
-            return "ℹ️ " + LEGACY_HELP_TITLES[selected]
-        if key in {"help_allowed", "recent_updates"}:
-            return LEGACY_HELP_TITLES[selected] + "\n" + PUBLIC_TEXT[selected]["help_allowed"].split("\n", 1)[1]
     return PUBLIC_TEXT[selected][key].format(**values)
 
 
 def public_help_text(language: str) -> str:
     text = public_text(language, "help_allowed")
-    return text + "\n\n" + public_text(language, "recent_updates") if usage_settings_enabled() else text
+    return text + "\n\n" + public_text(language, "recent_updates")
 
 
 def public_help_keyboard(
@@ -874,8 +851,6 @@ def public_help_keyboard(
     if parsed.scheme in {"http", "https"} and parsed.netloc:
         buttons.append({"text": public_text(language, "feedback"), "url": OWNER_CONTACT_URL})
     buttons.append({"text": public_text(language, "back"), "callback_data": "public:main"})
-    if not usage_settings_enabled():
-        return {"inline_keyboard": [buttons]}
     return {"inline_keyboard": [
         [{"text": public_text(language, key, state=public_text(language, "enabled" if enabled else "disabled")),
           "callback_data": f"public:{setting}"}
@@ -1066,8 +1041,6 @@ ADMIN_TEXT = {
 
 
 def admin_text(key: str) -> str:
-    if key == "help" and not usage_settings_enabled():
-        return LEGACY_HELP_TITLES[ui_language()]
     return ADMIN_TEXT[key][{"zh": 0, "en": 1, "ja": 2, "zh-cn": 3}[ui_language()]]
 
 URL_RE = re.compile(
@@ -1143,7 +1116,7 @@ class ACLStore:
             record["quota_updated_at"] = self._quota_timestamp()
             self._save()
 
-    def _apply_state(self, raw: dict[str, Any], migration_timestamp: int) -> None:
+    def _apply_state(self, raw: dict[str, Any], fallback_timestamp: int) -> None:
         if not isinstance(raw, dict):
             raise ValueError("ACL state must be an object")
         users = raw.get("users", {})
@@ -1180,7 +1153,7 @@ class ACLStore:
                     or requested_at <= 0):
                 raise ValueError("invalid ACL request timestamp")
         for setting in ("external_access_enabled", "ordinary_user_cookies_enabled",
-                        "auto_approve_enabled", "debug_mode"):
+                        "auto_approve_enabled"):
             if setting in raw and type(raw[setting]) is not bool:
                 raise ValueError(f"invalid ACL boolean: {setting}")
         daily_usage = raw.get("daily_usage", {})
@@ -1214,24 +1187,13 @@ class ACLStore:
             if type(limit) is not int or not 1 <= limit <= MAX_DAILY_LIMIT:
                 raise ValueError("invalid default daily limit")
             data["default_daily_limit"] = limit
-            updated_at = raw.get("default_daily_limit_updated_at", migration_timestamp)
+            updated_at = raw.get("default_daily_limit_updated_at", fallback_timestamp)
             if type(updated_at) is not int or updated_at < 0:
                 raise ValueError("invalid default daily limit timestamp")
             data["default_daily_limit_updated_at"] = updated_at
         elif "default_daily_limit_updated_at" in raw:
             raise ValueError("default daily limit timestamp without a limit")
-        for field in ("allowed_user_ids", "banned_user_ids"):
-            values = raw.get(field, [])
-            if not isinstance(values, list) or any(type(value) not in (int, str) for value in values):
-                raise ValueError("invalid legacy ACL user list")
-        legacy_allowed = {int(value) for value in raw.get("allowed_user_ids", [])}
-        legacy_banned = {int(value) for value in raw.get("banned_user_ids", [])}
-        known_ids = (
-            legacy_allowed
-            | legacy_banned
-            | {int(value) for value in pending}
-            | {int(value) for value in users}
-        )
+        known_ids = {int(value) for value in pending} | {int(value) for value in users}
         if data["owner_id"]:
             known_ids.add(data["owner_id"])
         for user_id in known_ids:
@@ -1243,29 +1205,12 @@ class ACLStore:
             for setting in ("debug_mode", *MEDIA_PREFERENCES):
                 if setting in record and type(record[setting]) is not bool:
                     raise ValueError(f"invalid ACL user boolean: {setting}")
-            record.pop("management_mode", None)
             record["user_id"] = user_id
             if user_id == data["owner_id"]:
                 record["quota"] = None
-            elif "quota" not in record:
-                if user_id in legacy_banned:
-                    record["quota"] = -1
-                elif user_id in legacy_allowed:
-                    legacy_value = record.get("daily_limit", DEFAULT_DAILY_LIMIT)
-                    if legacy_value is None:
-                        legacy_value = 0
-                    if type(legacy_value) not in (int, str):
-                        raise ValueError("invalid legacy daily limit")
-                    legacy_limit = int(legacy_value)
-                    if not 0 <= legacy_limit <= MAX_DAILY_LIMIT:
-                        raise ValueError("legacy daily limit out of range")
-                    record["quota"] = None if legacy_limit == 0 else legacy_limit
-                else:
-                    record["quota"] = 0
-            record.setdefault("quota_updated_at", migration_timestamp)
-            record.pop("daily_limit", None)
-            if user_id == data["owner_id"]:
-                record.setdefault("debug_mode", bool(raw.get("debug_mode", False)))
+            else:
+                record.setdefault("quota", 0)
+            record.setdefault("quota_updated_at", fallback_timestamp)
         jobs = data["pending_jobs"]
         if not isinstance(jobs, dict):
             raise ValueError("invalid pending jobs")
@@ -1348,9 +1293,9 @@ class ACLStore:
             if not candidate.exists():
                 continue
             try:
-                migration_timestamp = candidate.stat().st_mtime_ns
+                fallback_timestamp = candidate.stat().st_mtime_ns
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
-                self._apply_state(raw, migration_timestamp)
+                self._apply_state(raw, fallback_timestamp)
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
                 if candidate == self.path:
                     main_error = error
@@ -1976,10 +1921,6 @@ def cookie_menu_keyboard(
             [{"text": f'↩️ {admin_text("back")}', "callback_data": "nav:advanced"}],
         ],
     }
-
-
-def remove_keyboard() -> dict[str, bool]:
-    return {"remove_keyboard": True}
 
 
 def keyboard_json(markup: dict[str, Any]) -> str:
@@ -2716,17 +2657,6 @@ class TelegramAPI:
         options = {"timeout": timeout, "retry_rate_limit": False} if timeout else {}
         return self.call("sendMessage", data, **options)
 
-    def remove_reply_keyboard(self, chat_id: int) -> None:
-        result = self.send_message(
-            chat_id, admin_text("menu_ready"), reply_markup=remove_keyboard()
-        )
-        message_id = int((result or {}).get("message_id", 0) or 0)
-        if message_id:
-            try:
-                self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-            except RuntimeError:
-                LOG.warning("Could not delete reply-keyboard migration message")
-
     def edit_message(
         self,
         chat_id: int,
@@ -3264,6 +3194,9 @@ def fetch_fxtwitter(url: str) -> dict[str, Any] | None:
             LOG.exception("FxTwitter fallback failed")
     except (requests.RequestException, ValueError, TypeError):
         LOG.exception("FxTwitter fallback failed")
+    deadline = CURRENT_FETCH_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     tweet = fetch_vxtwitter(tweet_id)
     if tweet is not None and status == 404:
         # FxTwitter hides age-restricted posts that still exist; keep them
@@ -3546,7 +3479,7 @@ def inline_result_id(media_url: str, index: int) -> str:
 
 
 def inline_caption(
-    author: str, author_url: str, text: str, url: str, debug: bool = False
+    author: str, author_url: str, text: str, url: str, debug: bool = False, source: str = "FxTwitter"
 ) -> str:
     return tweet_html(
         author,
@@ -3554,7 +3487,7 @@ def inline_caption(
         text,
         url,
         1024,
-        {"zh": "取得方式：FxTwitter Inline", "en": "Method: FxTwitter Inline", "ja": "取得方法：FxTwitter Inline", "zh-cn": ("获取方式：FxTwitter Inline")}[ui_language()] if debug else "",
+        {"zh": "取得方式：", "en": "Method: ", "ja": "取得方法：", "zh-cn": "获取方式："}[ui_language()] + f"{source} Inline" if debug else "",
     )
 
 
@@ -3581,7 +3514,8 @@ def build_inline_results(
                 "parse_mode": "HTML", "disable_web_page_preview": True,
             },
         }]
-    caption = inline_caption(author, author_url, text, caption_url, debug)
+    caption = inline_caption(author, author_url, text, caption_url, debug,
+                             "vxTwitter" if tweet.get("source") == "vxtwitter" else "FxTwitter")
     results: list[dict[str, Any]] = []
     for index, item in enumerate(fxtwitter_media(tweet), start=1):
         if len(results) >= INLINE_RESULT_LIMIT:
@@ -3664,7 +3598,6 @@ def media_caption(
     if ui_language() in {"en", "ja"}:
         method = {
             "FxTwitter 直連": "FxTwitter direct",
-            "FxTwitter 備援": "FxTwitter fallback",
             "vxTwitter 直連": "vxTwitter direct",
             "gallery-dl（匿名）": "gallery-dl (anonymous)",
             "gallery-dl（Cookies）": "gallery-dl (Cookies)",
@@ -3672,8 +3605,7 @@ def media_caption(
             "yt-dlp（Cookies）": "yt-dlp (Cookies)",
         }.get(method, method)
     elif ui_language() == "zh-cn":
-        method = {"FxTwitter 直連": "FxTwitter 直连", "FxTwitter 備援": "FxTwitter 备用",
-                  "vxTwitter 直連": "vxTwitter 直连"}.get(method, method)
+        method = {"FxTwitter 直連": "FxTwitter 直连", "vxTwitter 直連": "vxTwitter 直连"}.get(method, method)
     return tweet_html(
         author,
         author_url,
@@ -4324,14 +4256,12 @@ class Bot:
         )
 
     def usage_preferences(self, user_id: int) -> dict[str, bool]:
-        if usage_settings_enabled(user_id):
-            return self.acl.media_preferences(user_id)
-        return {"tweet_link_enabled": True, "spoiler_enabled": False, "originals_enabled": True, "holiday_enabled": False}
+        return self.acl.media_preferences(user_id)
 
     def handle_update(self, update: dict[str, Any]) -> None:
         event = update.get("inline_query") or update.get("callback_query") or update.get("message") or update.get("edited_message") or {}
         user_id = int((event.get("from") or {}).get("id", 0) or 0)
-        with language_scope(self.acl.language(user_id), user_id):
+        with language_scope(self.acl.language(user_id)):
             self._handle_update(update)
 
     def _handle_update(self, update: dict[str, Any]) -> None:
@@ -4564,7 +4494,6 @@ class Bot:
                 return
             if self.acl.claim(user_id, argument):
                 self.api.configure_commands()
-                self.api.remove_reply_keyboard(chat_id)
                 self.api.send_message(
                     chat_id, {"zh": "所有者設定完成，管理選單已載入。", "en": "Owner configured. Management menu loaded.", "ja": "所有者を設定し、管理メニューを表示しました。", "zh-cn": ("所有者设置完成，管理菜单已加载。")}[ui_language()], message_id, owner_keyboard()
                 )
@@ -4759,16 +4688,10 @@ class Bot:
             self.inline_futures.discard(future)
         self.inline_slots.release()
 
-    def wait_for_inline_idle(self, timeout: float = 5) -> None:
-        with self.inline_futures_lock:
-            futures = set(self.inline_futures)
-        if futures:
-            wait(futures, timeout=timeout)
-
     def _process_inline_query(self, query_id: str, url: str, debug: bool,
                               user_id: int | None = None) -> None:
         language = self.acl.language(user_id) if user_id is not None else ui_language()
-        with language_scope(language, user_id):
+        with language_scope(language):
             self._build_inline_query_response(query_id, url, debug, user_id)
 
     def _build_inline_query_response(self, query_id: str, url: str, debug: bool,
@@ -4810,7 +4733,7 @@ class Bot:
                 LOG.warning("Could not answer failed inline query")
 
     def maybe_send_daily_report(self, force: bool = False) -> None:
-        with language_scope(self.acl.language(self.acl.owner_id), self.acl.owner_id):
+        with language_scope(self.acl.language(self.acl.owner_id)):
             self._send_daily_report(force)
 
     def _send_daily_report(self, force: bool = False) -> None:
@@ -4986,7 +4909,7 @@ class Bot:
         self.api.send_message(chat_id, text, message_id, keyboard, parse_mode="HTML")
 
     def system_status_text(self, viewer_id: int) -> str:
-        with language_scope(self.acl.language(viewer_id), viewer_id):
+        with language_scope(self.acl.language(viewer_id)):
             return self._system_status_text(viewer_id)
 
     def _system_status_text(self, viewer_id: int) -> str:
@@ -5005,7 +4928,7 @@ class Bot:
         return text.rstrip()
 
     def usage_overview_text(self, viewer_id: int) -> str:
-        with language_scope(self.acl.language(viewer_id), viewer_id):
+        with language_scope(self.acl.language(viewer_id)):
             return self._usage_overview_text()
 
     def _usage_overview_text(self) -> str:
@@ -5062,7 +4985,7 @@ class Bot:
 
     def handle_callback(self, callback: dict[str, Any]) -> None:
         user_id = int((callback.get("from") or {}).get("id", 0) or 0)
-        with language_scope(self.acl.language(user_id), user_id):
+        with language_scope(self.acl.language(user_id)):
             self._handle_callback(callback)
 
     def _handle_callback(self, callback: dict[str, Any]) -> None:
@@ -5117,8 +5040,6 @@ class Bot:
             destination = data.split(":", 1)[1]
             if destination == "updates":
                 destination = "help"  # Old settings keyboards still lead to the current page.
-            if not usage_settings_enabled(user_id) and destination in {*MEDIA_PREFERENCES, "updates"}:
-                destination = "help"
             if is_admin and not self.is_private_management_chat(user_id, chat_id):
                 self.api.answer_callback(callback_id, admin_text("private_only"), alert=True)
                 return
@@ -5669,7 +5590,7 @@ class Bot:
             return
         if user_id != self.acl.owner_id:
             self.api.send_message(
-                chat_id, public_text(self.acl.language(user_id), "url_only"), message_id, remove_keyboard()
+                chat_id, public_text(self.acl.language(user_id), "url_only"), message_id
             )
             return
         if user_id not in self.pending_cookie_uploads:
@@ -5725,7 +5646,7 @@ class Bot:
         command: str,
         argument: str,
     ) -> None:
-        with language_scope(self.acl.language(actor_id), actor_id):
+        with language_scope(self.acl.language(actor_id)):
             self._handle_owner_command(chat_id, message_id, actor_id, command, argument)
 
     def _handle_owner_command(
@@ -5735,7 +5656,6 @@ class Bot:
         is_owner = actor_id == self.acl.owner_id
         if command == "/menu":
             self.pending_user_searches.discard(actor_id)
-            self.api.remove_reply_keyboard(chat_id)
             self.api.send_message(
                 chat_id,
                 admin_text("menu_ready"),
@@ -5951,7 +5871,7 @@ class Bot:
                 self.jobs.task_done()
 
     def notify_cookie_failure(self) -> None:
-        with self.cookie_alert_lock, language_scope(self.acl.language(self.acl.owner_id), self.acl.owner_id):
+        with self.cookie_alert_lock, language_scope(self.acl.language(self.acl.owner_id)):
             self._notify_cookie_failure()
 
     def _notify_cookie_failure(self) -> None:
@@ -5980,7 +5900,7 @@ class Bot:
     def process_url(
         self, chat_id: int, message_id: int, user_id: int, url: str
     ) -> None:
-        with language_scope(self.acl.language(user_id), user_id):
+        with language_scope(self.acl.language(user_id)):
             token = CURRENT_FETCH_DEADLINE.set(time.monotonic() + MEDIA_FETCH_SECONDS)
             try:
                 self._process_url(chat_id, message_id, user_id, url)
@@ -6094,7 +6014,7 @@ class Bot:
         if entry is None:
             return False
         author, author_url, text, link = caption_parts
-        sensitive = usage_settings_enabled(user_id) and (
+        sensitive = (
             entry["sensitive"] or sensitive_metadata(root_tweet)
             or any(sensitive_metadata(item) for item in fxtwitter_media(root_tweet))
         )
@@ -6228,23 +6148,12 @@ class Bot:
                     fallback_oversized_videos = 0
             if cookie_invalid:
                 self.notify_cookie_failure()
-            fallback_tweet = root_tweet
-            if not files or not text:
-                fallback_tweet = fallback_tweet or fetch_fxtwitter(effective_url)
-            if fallback_tweet and not text:
-                text, author, author_url = fxtwitter_text_author(fallback_tweet)
-            if fallback_tweet and not files and fallback_tweet is not root_tweet:
-                files, fallback_oversized_videos = download_fxtwitter_media(
-                    fallback_tweet, directory
-                )
-                if files:
-                    method = "FxTwitter 備援"
             files, rejected = trim_files(files)
             # Size-rejected items already have their own notice. Count only
             # other missing media, including downloads stopped by the deadline.
             fallback_skipped_media = fallback_skipped_media or (
                 len(files) + len(rejected) + fallback_oversized_videos
-                < len(fxtwitter_media(fallback_tweet or {}))
+                < len(fxtwitter_media(root_tweet or {}))
             )
             if (not files and not text and not rejected and not fallback_oversized_videos
                     and not self.acl.job_batches(chat_id, message_id)):
@@ -6265,12 +6174,11 @@ class Bot:
                 for path in files
                 if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".m4v", ".gif"}
             ]
-            source_sensitive = (
-                sensitive_metadata(root_tweet) or sensitive_metadata(fallback_tweet)
-                or any(sensitive_metadata(item) for item in fxtwitter_media(fallback_tweet or {}))
+            sensitive = bool(
+                sensitive_metadata(root_tweet)
+                or any(sensitive_metadata(item) for item in fxtwitter_media(root_tweet or {}))
                 or downloaded_media_sensitive(directory)
             )
-            sensitive = usage_settings_enabled(user_id) and source_sensitive
             caption = media_caption(
                 author,
                 author_url,
@@ -6284,7 +6192,7 @@ class Bot:
                 return
             # Only a complete, freshly delivered post may be reused later.
             cacheable = bool(
-                fresh and root_tweet and fallback_tweet is root_tweet and files and not rejected
+                fresh and root_tweet and files and not rejected
                 and not fallback_oversized_videos and not fallback_skipped_media
                 and len(files) == len(fxtwitter_media(root_tweet))
             )
@@ -6316,7 +6224,7 @@ class Bot:
                         and (not originals or (len(document_ids) == len(documents) and None not in document_ids))):
                     self.remember_media(tweet_id, {
                         "source_count": len(files),
-                        "sensitive": bool(source_sensitive),
+                        "sensitive": sensitive,
                         "previews": [CachedMedia(file_id, path.suffix.lower())
                                      for file_id, path in zip(preview_ids, previews)],
                         "documents": [CachedMedia(file_id, path.suffix.lower())

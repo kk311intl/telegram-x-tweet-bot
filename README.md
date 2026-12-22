@@ -1,4 +1,4 @@
-# Telegram X／Twitter 貼文媒體 Bot · v3.14.2
+# Telegram X／Twitter 貼文媒體 Bot · v3.14.3
 
 [中文](#中文) / [日本語](#日本語) / [English](#english)
 
@@ -42,6 +42,8 @@ sudo x-tweet-bot-config status
 systemctl status x-tweet-telegram-bot.service --no-pager
 ```
 
+其他管理命令都會重啟服務：`set-cookies <cookies.txt>` 匯入 Netscape 格式 Cookies（與 Bot 內匯入相同），`clear-cookies` 清除；`refresh-identity` 在 BotFather 修改使用者名稱後重新讀取；`new-claim-code` 產生並顯示新的認領碼，尚未設定所有者時，可在 Bot 私聊傳送 `/claim 認領碼` 成為所有者，代替 `set-owner`。
+
 ### 設定與使用
 
 設定在 `/etc/x-tweet-telegram-bot.env`，僅 root 可讀；狀態在 `/var/lib/x-tweet-telegram-bot`。不要把這些檔案或其備份放進 Git。
@@ -55,13 +57,20 @@ systemctl status x-tweet-telegram-bot.service --no-pager
 | `DAILY_REPORT_HOUR` | 0 | 向所有者發送用量與待審申請簡報的整點，0–23。 |
 | `DEFAULT_DAILY_LIMIT` | 50 | 新授權普通用戶額度，1–100000；Bot 內設定優先，不批次改現有額度。 |
 | `OWNER_CONTACT_URL` | 空白 | 使用設定頁的「問題反饋」按鈕連結，例如 https://t.me/YOUR_USERNAME；空白則不顯示。 |
-| `USAGE_SETTINGS_USER_IDS` | 空白 | 使用設定及其新功能的試用名單，以逗號分隔 Telegram 用戶 ID；其他帳號維持舊版行為。空白代表全部開放，修改後須重啟。 |
 | `WORKER_COUNT` | 2 | 貼文並行數，1–8。 |
 | `MAX_USER_PENDING` | 3 | 每位用戶最多同時處理或排隊的貼文數，1–100；相同貼文尚未完成時不重複接收或扣額度。 |
 | `MEDIA_FETCH_SECONDS` | 240 | 抓取媒體與切換來源共用的秒數，60–900；不包含排隊與 Telegram 發送。 |
 | `MIN_FREE_DISK_BYTES` | 1073741824 | 可用空間低於 1 GiB 時不接受新下載。 |
 | `TEMP_SOFT_LIMIT_BYTES` | 1073741824 | 媒體暫存達到 1 GiB 時不接受新下載；非硬配額。 |
 | `TEMP_RETENTION_HOURS` | 24 | 清理過期且未使用的媒體暫存；啟動時及每小時檢查。 |
+| `MAX_QUEUE` | 12 | 所有用戶合計排隊中的貼文上限，1–100；額滿時提示稍後再試。 |
+| `MAX_MEDIA_BYTES` | 50000000 | 單張圖片等非影片媒體的下載上限，1 MiB–50 MB。 |
+| `MAX_VIDEO_BYTES` | 50000000 | 單支影片的下載上限，1 MiB–50 MB（Telegram 的上限）。 |
+| `MAX_TOTAL_BYTES` | 167772160 | 單篇貼文全部媒體合計上限（160 MiB），1–500 MiB。 |
+| `INLINE_CACHE_SECONDS` | 60 | Inline 結果的快取秒數，0–3600；0 為不快取。 |
+| `INLINE_WORKER_COUNT` | 2 | Inline 查詢並行數，1–4；修改後須重啟。 |
+| `INLINE_MAX_PENDING` | 4 | 同時處理及等待中的 Inline 查詢上限，1–32，不低於並行數；修改後須重啟。 |
+| `LOG_LEVEL` | INFO | 日誌等級（如 `DEBUG`、`WARNING`）；修改後須重啟。 |
 
 簡報與換日設為同一時刻時，統計剛結束的完整額度日；否則顯示發送當下的用量。例如兩者都設為 0，就會在午夜推送前一天的完整統計。用量按扣除額度的次數計算，不等於成功傳送次數。其他上限與設定範圍見 `bot.py`，依賴版本見 `requirements.txt`。
 
@@ -150,6 +159,8 @@ sudo x-tweet-bot-config status
 systemctl status x-tweet-telegram-bot.service --no-pager
 ```
 
+ほかの管理コマンドはいずれもサービスを再起動します。`set-cookies <cookies.txt>` は Netscape 形式の Cookies を取り込み（Bot 内の取り込みと同じ）、`clear-cookies` は削除します。`refresh-identity` は BotFather でユーザー名を変えた後に読み直します。`new-claim-code` は新しい登録コードを作成して表示します。所有者が未設定なら、Bot との個別チャットで `/claim 登録コード` を送ると `set-owner` の代わりに所有者になれます。
+
 ### 設定と利用
 
 設定ファイルは `/etc/x-tweet-telegram-bot.env` にあり、root のみ読み取れます。状態データは `/var/lib/x-tweet-telegram-bot` に保存されます。これらのファイルやバックアップを Git に入れないでください。
@@ -163,13 +174,20 @@ systemctl status x-tweet-telegram-bot.service --no-pager
 | `DAILY_REPORT_HOUR` | 0 | 所有者に使用量と審査待ち申請のレポートを送る時刻、0–23 時。 |
 | `DEFAULT_DAILY_LIMIT` | 50 | 新規承認ユーザーの上限、1–100000。Bot 内の設定が優先し、既存の上限は変えません。 |
 | `OWNER_CONTACT_URL` | 空欄 | 利用設定ページの「問い合わせ」ボタンのリンク。例：https://t.me/YOUR_USERNAME。空欄なら非表示。 |
-| `USAGE_SETTINGS_USER_IDS` | 空欄 | 利用設定と新機能を試す Telegram ユーザー ID のカンマ区切りリスト。対象外は従来の動作を維持し、空欄なら全員に有効。変更後は再起動が必要。 |
 | `WORKER_COUNT` | 2 | 投稿処理の並列数、1–8。 |
 | `MAX_USER_PENDING` | 3 | 1人あたりの処理中・待機中の投稿数、1–100。同じ投稿の処理が終わるまでは重複受付・課金しません。 |
 | `MEDIA_FETCH_SECONDS` | 240 | メディア取得と配信元切り替えで共有する秒数、60–900。待機列と Telegram への送信は含みません。 |
 | `MIN_FREE_DISK_BYTES` | 1073741824 | 空き容量が 1 GiB 未満なら新規ダウンロードを停止。 |
 | `TEMP_SOFT_LIMIT_BYTES` | 1073741824 | メディア一時ファイルが 1 GiB に達したら受付停止。ハード上限ではありません。 |
 | `TEMP_RETENTION_HOURS` | 24 | 未使用の古いメディア一時ファイルを起動時と1時間ごとに確認・削除。 |
+| `MAX_QUEUE` | 12 | 全ユーザー合計の待機中の投稿数の上限、1–100。満杯のときは後で再試行するよう案内します。 |
+| `MAX_MEDIA_BYTES` | 50000000 | 画像など動画以外のメディア1件のダウンロード上限、1 MiB–50 MB。 |
+| `MAX_VIDEO_BYTES` | 50000000 | 動画1件のダウンロード上限、1 MiB–50 MB（Telegram の上限）。 |
+| `MAX_TOTAL_BYTES` | 167772160 | 1投稿の全メディア合計の上限（160 MiB）、1–500 MiB。 |
+| `INLINE_CACHE_SECONDS` | 60 | インライン結果のキャッシュ秒数、0–3600。0 でキャッシュしません。 |
+| `INLINE_WORKER_COUNT` | 2 | インライン処理の並列数、1–4。変更後は再起動が必要。 |
+| `INLINE_MAX_PENDING` | 4 | 処理中と待機中のインライン要求の上限、1–32。並列数を下回りません。変更後は再起動が必要。 |
+| `LOG_LEVEL` | INFO | ログレベル（`DEBUG`、`WARNING` など）。変更後は再起動が必要。 |
 
 レポートと利用日の切り替えを同じ時刻にすると、終了した1日分の使用量を報告します。それ以外は送信時点の使用量です。両方を 0 にすると、午前0時に前日分を報告します。使用量は上限から差し引いた回数で、送信成功数ではありません。その他の上限と設定範囲は `bot.py`、依存パッケージのバージョンは `requirements.txt` を参照してください。
 
@@ -258,6 +276,8 @@ sudo x-tweet-bot-config status
 systemctl status x-tweet-telegram-bot.service --no-pager
 ```
 
+The other management commands all restart the service: `set-cookies <cookies.txt>` imports Netscape-format Cookies (the same as importing in the bot) and `clear-cookies` removes them; `refresh-identity` re-reads the bot username after changing it in BotFather; `new-claim-code` creates and prints a new claim code. While no owner is set, sending `/claim CODE` in a private chat with the bot makes you the owner, instead of `set-owner`.
+
 ### Configure and use
 
 Settings are in `/etc/x-tweet-telegram-bot.env`, readable only by root. State is stored in `/var/lib/x-tweet-telegram-bot`. Do not put these files or their backups in Git.
@@ -271,13 +291,20 @@ After changing the initial quota, contact URL, timezone/schedule, media sizes, q
 | `DAILY_REPORT_HOUR` | 0 | Local hour for sending the owner a report of usage and pending requests, 0–23. |
 | `DEFAULT_DAILY_LIMIT` | 50 | Quota for newly approved regular users, 1–100000; the in-bot default takes priority and existing quotas stay unchanged. |
 | `OWNER_CONTACT_URL` | empty | Usage settings Feedback button URL, e.g. https://t.me/YOUR_USERNAME; omitted when empty. |
-| `USAGE_SETTINGS_USER_IDS` | empty | Comma-separated Telegram user IDs allowed to try Usage settings and its new features; other accounts keep the previous behavior. Empty enables them for everyone. Restart after changing. |
 | `WORKER_COUNT` | 2 | Concurrent post jobs, 1–8. |
 | `MAX_USER_PENDING` | 3 | Queued and running posts per user, 1–100. A post already in progress is not accepted or charged again. |
 | `MEDIA_FETCH_SECONDS` | 240 | Seconds shared by media fetching and source changes, 60–900; excludes queue time and Telegram sends. |
 | `MIN_FREE_DISK_BYTES` | 1073741824 | Stop accepting downloads below 1 GiB free. |
 | `TEMP_SOFT_LIMIT_BYTES` | 1073741824 | Stop accepting downloads at 1 GiB of media temporary files; not a hard quota. |
 | `TEMP_RETENTION_HOURS` | 24 | Check and remove expired, unused media temporary files at startup and hourly. |
+| `MAX_QUEUE` | 12 | Maximum posts waiting in the queue across all users, 1–100; when full, users are asked to try again later. |
+| `MAX_MEDIA_BYTES` | 50000000 | Download limit for each non-video item such as a photo, 1 MiB–50 MB. |
+| `MAX_VIDEO_BYTES` | 50000000 | Download limit for each video, 1 MiB–50 MB (Telegram's limit). |
+| `MAX_TOTAL_BYTES` | 167772160 | Combined limit for all media in one post (160 MiB), 1–500 MiB. |
+| `INLINE_CACHE_SECONDS` | 60 | Seconds inline results are cached, 0–3600; 0 disables caching. |
+| `INLINE_WORKER_COUNT` | 2 | Parallel inline queries, 1–4. Restart after changing. |
+| `INLINE_MAX_PENDING` | 4 | Maximum inline queries running or waiting, 1–32, never below the parallel count. Restart after changing. |
+| `LOG_LEVEL` | INFO | Log level, such as `DEBUG` or `WARNING`. Restart after changing. |
 
 When the report and reset hours match, the report covers the completed usage day. Otherwise it shows usage at send time. Set both to 0 to report the full previous day at midnight. Usage counts quota deductions, not successful deliveries. See `bot.py` for other limits and configuration ranges, and `requirements.txt` for dependency versions.
 
