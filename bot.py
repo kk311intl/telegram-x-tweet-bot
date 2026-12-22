@@ -656,7 +656,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n成人内容的推文取得更快，文字也会一起显示，并默认遮罩。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n成人内容的推文取得更快，文字也会一起显示。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -703,7 +703,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n成人內容的貼文取得更快，文字也會一起顯示，並預設遮罩。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n成人內容的貼文取得更快，文字也會一起顯示。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -750,7 +750,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nAdult posts now load faster, include their text and are covered by default.",
+        "recent_updates": f"What's new · {APP_VERSION}\nAdult posts now load faster and include their text.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -797,7 +797,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n成人向けの投稿を速く取得できるようになり、本文も表示して既定でぼかします。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n成人向けの投稿を速く取得できるようになり、本文も表示します。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -3174,7 +3174,6 @@ def fetch_fxtwitter(url: str) -> dict[str, Any] | None:
     if not match:
         return None
     tweet_id = match["tweet_id"]
-    status: int | None = None
     try:
         response = http_session().get(
             f"https://api.fxtwitter.com/i/status/{tweet_id}",
@@ -3197,12 +3196,8 @@ def fetch_fxtwitter(url: str) -> dict[str, Any] | None:
     deadline = CURRENT_FETCH_DEADLINE.get()
     if deadline is not None and time.monotonic() >= deadline:
         return None
-    tweet = fetch_vxtwitter(tweet_id)
-    if tweet is not None and status == 404:
-        # FxTwitter hides age-restricted posts that still exist; keep them
-        # behind the spoiler even though vxTwitter does not flag them.
-        tweet["possibly_sensitive"] = True
-    return tweet
+    # vxTwitter's own sensitivity flag is kept as is.
+    return fetch_vxtwitter(tweet_id)
 
 
 def fetch_vxtwitter(tweet_id: str) -> dict[str, Any] | None:

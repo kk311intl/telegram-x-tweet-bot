@@ -3339,7 +3339,7 @@ test "$(umask)" = 0077
             response.json.return_value = vx_payload
             return response
 
-        for fx_status, sensitive in ((404, True), (500, False)):
+        for fx_status, sensitive in ((404, False), (500, False)):
             with self.subTest(fx_status=fx_status), patch.object(bot, "http_session") as session, \
                  patch.object(bot.LOG, "info"), patch.object(bot.LOG, "exception"):
                 session.return_value.get.side_effect = [respond(fx_status), respond(200)]
@@ -3367,6 +3367,7 @@ test "$(umask)" = 0077
         })
         self.assertEqual(bot.fxtwitter_media(tweet)[0]["url"], "https://pbs.twimg.com/media/p.jpg?name=orig")
         self.assertEqual(bot.fxtwitter_tweet_url(tweet), "https://x.com/i/status/5")
+        self.assertTrue(bot.sensitive_metadata(bot.vxtwitter_to_fxtwitter({"tweetID": "5", "possibly_sensitive": True})))
         for payload in ({}, {"tweetID": "abc"}, {"tweetID": "5", "media_extended": "bad"}):
             converted = bot.vxtwitter_to_fxtwitter(payload)
             self.assertTrue(converted is None or bot.fxtwitter_media(converted) == [])
