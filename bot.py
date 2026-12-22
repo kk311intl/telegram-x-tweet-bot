@@ -36,7 +36,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.1"
+APP_VERSION = "3.14.2"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -671,7 +671,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n视频预览本身就是原始文件，不再另外发送一次，处理更快。图片仍会附上原始文件。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n成人内容的推文取得更快，文字也会一起显示，并默认遮罩。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -718,7 +718,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n影片預覽本身就是原始檔案，不再另外傳送一次，處理更快。圖片仍會附上原檔。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n成人內容的貼文取得更快，文字也會一起顯示，並預設遮罩。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -765,7 +765,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nVideo previews already are the original files, so they are no longer sent a second time and arrive faster. Photos still come with their originals.",
+        "recent_updates": f"What's new · {APP_VERSION}\nAdult posts now load faster, include their text and are covered by default.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -812,7 +812,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n動画のプレビューはそのまま元ファイルなので、もう一度送るのをやめて速くなりました。画像には引き続き元ファイルを添付します。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n成人向けの投稿を速く取得できるようになり、本文も表示して既定でぼかします。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -3239,30 +3239,89 @@ def fetch_tweet_text(url: str) -> tuple[str, str, str]:
 
 
 def fetch_fxtwitter(url: str) -> dict[str, Any] | None:
+    """Return FxTwitter-shaped post data, using vxTwitter when FxTwitter has none."""
     match = URL_RE.search(url)
     if not match:
         return None
+    tweet_id = match["tweet_id"]
+    status: int | None = None
     try:
         response = http_session().get(
-            f"https://api.fxtwitter.com/i/status/{match['tweet_id']}",
+            f"https://api.fxtwitter.com/i/status/{tweet_id}",
             timeout=media_http_timeout(),
         )
         response.raise_for_status()
         payload = response.json()
-        if not isinstance(payload, dict):
-            return None
-        tweet = payload.get("tweet") or payload.get("status")
-        return tweet if isinstance(tweet, dict) else None
+        if isinstance(payload, dict):
+            tweet = payload.get("tweet") or payload.get("status")
+            if isinstance(tweet, dict):
+                return tweet
     except requests.HTTPError as error:
         status = error.response.status_code if error.response is not None else None
         if status in {403, 404}:
             LOG.info("FxTwitter unavailable (HTTP %s)", status)
         else:
             LOG.exception("FxTwitter fallback failed")
-        return None
     except (requests.RequestException, ValueError, TypeError):
         LOG.exception("FxTwitter fallback failed")
+    tweet = fetch_vxtwitter(tweet_id)
+    if tweet is not None and status == 404:
+        # FxTwitter hides age-restricted posts that still exist; keep them
+        # behind the spoiler even though vxTwitter does not flag them.
+        tweet["possibly_sensitive"] = True
+    return tweet
+
+
+def fetch_vxtwitter(tweet_id: str) -> dict[str, Any] | None:
+    try:
+        response = http_session().get(
+            f"https://api.vxtwitter.com/i/status/{tweet_id}",
+            timeout=media_http_timeout(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return vxtwitter_to_fxtwitter(payload) if isinstance(payload, dict) else None
+    except requests.HTTPError as error:
+        status = error.response.status_code if error.response is not None else None
+        if status in {403, 404}:
+            LOG.info("vxTwitter unavailable (HTTP %s)", status)
+        else:
+            LOG.exception("vxTwitter fallback failed")
         return None
+    except (requests.RequestException, ValueError, TypeError):
+        LOG.exception("vxTwitter fallback failed")
+        return None
+
+
+def vxtwitter_to_fxtwitter(payload: dict[str, Any]) -> dict[str, Any] | None:
+    tweet_id = str(payload.get("tweetID") or "").strip()
+    if not re.fullmatch(r"[0-9]{1,25}", tweet_id):
+        return None
+    screen_name = str(payload.get("user_screen_name") or "").strip()
+    media: list[dict[str, Any]] = []
+    items = payload.get("media_extended")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        size = item.get("size") if isinstance(item.get("size"), dict) else {}
+        media.append({
+            "type": item.get("type"),
+            "url": item.get("url"),
+            "thumbnail_url": item.get("thumbnail_url"),
+            "width": size.get("width"),
+            "height": size.get("height"),
+            "duration": media_number(item.get("duration_millis")) / 1000,
+            "altText": item.get("altText"),
+        })
+    return {
+        "id": tweet_id,
+        "url": normalize_status_url(str(payload.get("tweetURL") or "")) or "",
+        "text": str(payload.get("text") or ""),
+        "author": {"name": payload.get("user_name") or "", "screen_name": screen_name},
+        "possibly_sensitive": payload.get("possibly_sensitive") is True,
+        "media": {"all": media},
+        "source": "vxtwitter",
+    }
 
 
 def sensitive_metadata(value: Any) -> bool:
@@ -3606,13 +3665,15 @@ def media_caption(
         method = {
             "FxTwitter 直連": "FxTwitter direct",
             "FxTwitter 備援": "FxTwitter fallback",
+            "vxTwitter 直連": "vxTwitter direct",
             "gallery-dl（匿名）": "gallery-dl (anonymous)",
             "gallery-dl（Cookies）": "gallery-dl (Cookies)",
             "yt-dlp（匿名）": "yt-dlp (anonymous)",
             "yt-dlp（Cookies）": "yt-dlp (Cookies)",
         }.get(method, method)
     elif ui_language() == "zh-cn":
-        method = {"FxTwitter 直連": "FxTwitter 直连", "FxTwitter 備援": "FxTwitter 备用"}.get(method, method)
+        method = {"FxTwitter 直連": "FxTwitter 直连", "FxTwitter 備援": "FxTwitter 备用",
+                  "vxTwitter 直連": "vxTwitter 直连"}.get(method, method)
     return tweet_html(
         author,
         author_url,
@@ -6117,7 +6178,7 @@ class Bot:
                     download_fxtwitter_media(root_tweet, directory, outcomes=outcomes)
                 )
                 if files:
-                    method = "FxTwitter 直連"
+                    method = "vxTwitter 直連" if root_tweet.get("source") == "vxtwitter" else "FxTwitter 直連"
                     source_files = {}
                     for path in files:
                         match = re.fullmatch(r"fxtwitter_(\d+)\.[A-Za-z0-9]+", path.name)

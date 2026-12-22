@@ -1,4 +1,4 @@
-# Telegram X／Twitter 貼文媒體 Bot · v3.14.1
+# Telegram X／Twitter 貼文媒體 Bot · v3.14.2
 
 [中文](#中文) / [日本語](#日本語) / [English](#english)
 
@@ -15,7 +15,7 @@ Demo: [@TwitterPreviewerBot](https://t.me/TwitterPreviewerBot)
 已接收的貼文會在原訊息加上 👀，處理結束後移除；無法識別的一般內容標示 🤔，並保留文字提示。
 輸入只採用第一個有效貼文網址，追蹤參數、媒體序號及後綴不會帶入處理或輸出。
 
-「使用設定」的四個開關依序為推文連結、原檔輸出、NSFW 遮罩、節日彩蛋，預設開啟，按帳號保存，所有角色均可使用。最近更新顯示在同頁文字下方。關閉推文連結會隱藏預覽末尾的來源網址，作者名稱的超連結保留。來源標記為敏感的媒體預覽預設遮罩，固定加上 🙈；關閉遮罩不影響回應。這是來源標記，不是內容鑑定。Inline 的敏感內容在遮罩開啟時改用遮罩文字卡。
+「使用設定」的四個開關依序為推文連結、原檔輸出、NSFW 遮罩、節日彩蛋，預設開啟，按帳號保存，所有角色均可使用。最近更新顯示在同頁文字下方。關閉推文連結會隱藏預覽末尾的來源網址，作者名稱的超連結保留。來源標記為敏感的媒體預覽預設遮罩，固定加上 🙈；關閉遮罩不影響回應。FxTwitter 不提供、改由 vxTwitter 取得的貼文通常是年齡限制內容，也一併遮罩。這是來源標記，不是內容鑑定。Inline 的敏感內容在遮罩開啟時改用遮罩文字卡。
 
 節日彩蛋只替換原訊息處理中的 👀，以 UTC 當天為準：元旦及西方復活節 🎉、萬聖夜 🎃、聖誕節 🎄。中文另保留農曆臘月三十及正月初一 🎉；沒有臘月三十的年份不以廿九代替。Telegram 的一般回應不支援彩蛋圖案，因此復活節使用 🎉。農曆由 `lunardate` 在本機換算，支援 1900–2099 年，超出範圍不套用農曆節日。
 
@@ -123,7 +123,7 @@ X/Twitter の単一投稿の URL を送ると、投稿者へのリンク、本�
 受け付けた投稿のメッセージに 👀 を付け、処理が終わると外します。通常の入力で内容を認識できない場合は 🤔 を付け、案内文も返信します。
 最初の有効な投稿URLだけを使い、追跡パラメーターやメディア番号などの後続部分は処理・出力に含めません。
 
-「利用設定」の4つのスイッチは、投稿リンク・元ファイル・NSFW ぼかし・季節のリアクションの順に並びます。既定はオンで、所有者・管理者を含めアカウントごとに保存します。最近の更新は同じ画面の本文下部に表示します。投稿リンクをオフにするとプレビュー末尾の投稿URLを隠し、投稿者名のリンクは残します。配信元がセンシティブとしたプレビューは既定でぼかし、常に 🙈 を付けます。ぼかしをオフにしてもリアクションは付きます。内容の独自判定はしません。インライン共有では、ぼかしがオンのセンシティブな投稿は隠した本文のカードにします。
+「利用設定」の4つのスイッチは、投稿リンク・元ファイル・NSFW ぼかし・季節のリアクションの順に並びます。既定はオンで、所有者・管理者を含めアカウントごとに保存します。最近の更新は同じ画面の本文下部に表示します。投稿リンクをオフにするとプレビュー末尾の投稿URLを隠し、投稿者名のリンクは残します。配信元がセンシティブとしたプレビューは既定でぼかし、常に 🙈 を付けます。ぼかしをオフにしてもリアクションは付きます。FxTwitter が返さず vxTwitter から取得した投稿は年齢制限付きであることが多いため、同じくぼかします。内容の独自判定はしません。インライン共有では、ぼかしがオンのセンシティブな投稿は隠した本文のカードにします。
 
 季節のリアクションは処理中の元メッセージの 👀 だけを置き換えます。UTC の当日限定で、元日と西方教会の復活祭は 🎉、ハロウィーンは 🎃、クリスマスは 🎄。中国語のみ旧暦12月30日と1月1日も 🎉 にします。12月30日がない年は29日で代用しません。Telegram の通常リアクションでは卵が使えないため、復活祭は 🎉 にしています。旧暦は `lunardate` でローカル計算し、対応範囲の1900～2099年以外では旧暦の行事を適用しません。
 
@@ -231,7 +231,7 @@ Send a single X/Twitter post URL to receive a link to its author, text, images a
 Accepted posts get a 👀 reaction on the original message, removed when processing ends. Unrecognized ordinary input gets a 🤔 reaction as well as a text prompt.
 Only the first valid post URL is used; tracking parameters, media indexes and other suffixes are discarded before processing or output.
 
-Usage settings has four toggles, ordered as post links, original files, NSFW spoilers and holiday reactions. All default to on and are saved per account, including owners and administrators. What's new appears below the instructions on the same page. Turning post links off hides the trailing source URL in previews while keeping the author's name linked. Previews flagged as sensitive by the source are covered by default and always get 🙈, even with spoilers off. This uses source flags rather than independent content classification. With spoilers enabled, sensitive inline results use a covered text card.
+Usage settings has four toggles, ordered as post links, original files, NSFW spoilers and holiday reactions. All default to on and are saved per account, including owners and administrators. What's new appears below the instructions on the same page. Turning post links off hides the trailing source URL in previews while keeping the author's name linked. Previews flagged as sensitive by the source are covered by default and always get 🙈, even with spoilers off. Posts that FxTwitter withholds but vxTwitter returns are usually age-restricted, so they are covered too. This uses source flags rather than independent content classification. With spoilers enabled, sensitive inline results use a covered text card.
 
 Holiday reactions replace only the processing 👀 on the original message, for that UTC calendar day: New Year's Day and Western Easter 🎉, Halloween 🎃, and Christmas 🎄. Chinese also gets 🎉 on lunar month 12, day 30, and lunar New Year's Day. When month 12 has only 29 days, the 29th is not substituted. Telegram's standard reactions have no egg emoji, so Easter uses 🎉. `lunardate` calculates lunar dates locally for 1900–2099; lunar holidays are skipped outside that range.
 

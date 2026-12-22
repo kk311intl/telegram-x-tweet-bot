@@ -3315,9 +3315,10 @@ test "$(umask)" = 0077
 
     def test_unavailable_sources_log_expected_status_without_tracebacks(self):
         url = "https://x.com/NASA/status/123"
-        for fetch, status, expected in (
-            (bot.fetch_tweet_text, 403, ("", "", "")),
-            (bot.fetch_fxtwitter, 404, None),
+        for fetch, status, expected, notices in (
+            (bot.fetch_tweet_text, 403, ("", "", ""), 1),
+            # FxTwitter and the vxTwitter fallback each log once.
+            (bot.fetch_fxtwitter, 404, None, 2),
         ):
             with self.subTest(fetch=fetch.__name__), patch.object(
                 bot, "http_session"
@@ -3328,8 +3329,56 @@ test "$(umask)" = 0077
                 response.status_code = status
                 response.raise_for_status.side_effect = bot.requests.HTTPError(response=response)
                 self.assertEqual(fetch(url), expected)
-                info.assert_called_once()
+                self.assertEqual(info.call_count, notices)
                 exception.assert_not_called()
+
+    def test_vxtwitter_fills_in_when_fxtwitter_hides_a_post(self):
+        vx_payload = {
+            "tweetID": "123", "tweetURL": "https://twitter.com/Example/status/123",
+            "text": "body", "user_name": "Example Name", "user_screen_name": "Example",
+            "possibly_sensitive": False,
+            "media_extended": [
+                {"type": "video", "url": "https://video.twimg.com/a/vid/720x1280/v.mp4",
+                 "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                 "size": {"width": 720, "height": 1280}, "duration_millis": 9500},
+                {"type": "image", "url": "https://pbs.twimg.com/media/p.jpg"},
+            ],
+        }
+
+        def respond(status):
+            response = MagicMock(status_code=status)
+            if status >= 400:
+                response.raise_for_status.side_effect = bot.requests.HTTPError(response=response)
+            response.json.return_value = vx_payload
+            return response
+
+        for fx_status, sensitive in ((404, True), (500, False)):
+            with self.subTest(fx_status=fx_status), patch.object(bot, "http_session") as session, \
+                 patch.object(bot.LOG, "info"), patch.object(bot.LOG, "exception"):
+                session.return_value.get.side_effect = [respond(fx_status), respond(200)]
+                tweet = bot.fetch_fxtwitter("https://x.com/Example/status/123")
+                urls = [call.args[0] for call in session.return_value.get.call_args_list]
+                self.assertEqual(urls, ["https://api.fxtwitter.com/i/status/123",
+                                        "https://api.vxtwitter.com/i/status/123"])
+                self.assertEqual(tweet["source"], "vxtwitter")
+                self.assertEqual(bot.sensitive_metadata(tweet), sensitive)
+                self.assertEqual(bot.fxtwitter_tweet_url(tweet), "https://x.com/Example/status/123")
+                self.assertEqual(bot.fxtwitter_text_author(tweet),
+                                 ("body", "Example Name", "https://x.com/Example"))
+                media = bot.fxtwitter_media(tweet)
+                self.assertEqual([(item["type"], item["width"], item["duration"]) for item in media],
+                                 [("video", 720, 9)])
+                self.assertEqual(bot.inline_thumbnail_url(media[0]), "https://pbs.twimg.com/thumb.jpg")
+
+    def test_vxtwitter_photos_and_invalid_payloads(self):
+        tweet = bot.vxtwitter_to_fxtwitter({
+            "tweetID": "5", "media_extended": [{"type": "photo", "url": "https://pbs.twimg.com/media/p.jpg"}],
+        })
+        self.assertEqual(bot.fxtwitter_media(tweet)[0]["url"], "https://pbs.twimg.com/media/p.jpg?name=orig")
+        self.assertEqual(bot.fxtwitter_tweet_url(tweet), "https://x.com/i/status/5")
+        for payload in ({}, {"tweetID": "abc"}, {"tweetID": "5", "media_extended": "bad"}):
+            converted = bot.vxtwitter_to_fxtwitter(payload)
+            self.assertTrue(converted is None or bot.fxtwitter_media(converted) == [])
 
     def test_unexpected_source_http_failure_keeps_error_traceback(self):
         response = MagicMock(status_code=500)
