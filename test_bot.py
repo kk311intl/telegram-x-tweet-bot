@@ -3354,7 +3354,7 @@ test "$(umask)" = 0077
                                  ("body", "Example Name", "https://x.com/Example"))
                 media = bot.fxtwitter_media(tweet)
                 self.assertEqual([(item["type"], item["width"], item["duration"]) for item in media],
-                                 [("video", 720, 9)])
+                                 [("video", 720, 9), ("photo", 0, 0)])
                 self.assertEqual(bot.inline_thumbnail_url(media[0]), "https://pbs.twimg.com/thumb.jpg")
         with bot.language_scope("en"):
             self.assertIn("Method: vxTwitter Inline", bot.inline_caption("a", "", "t", "", True, "vxTwitter"))
@@ -3363,7 +3363,7 @@ test "$(umask)" = 0077
 
     def test_vxtwitter_photos_and_invalid_payloads(self):
         tweet = bot.vxtwitter_to_fxtwitter({
-            "tweetID": "5", "media_extended": [{"type": "photo", "url": "https://pbs.twimg.com/media/p.jpg"}],
+            "tweetID": "5", "media_extended": [{"type": "image", "url": "https://pbs.twimg.com/media/p.jpg"}],
         })
         self.assertEqual(bot.fxtwitter_media(tweet)[0]["url"], "https://pbs.twimg.com/media/p.jpg?name=orig")
         self.assertEqual(bot.fxtwitter_tweet_url(tweet), "https://x.com/i/status/5")
@@ -3371,6 +3371,16 @@ test "$(umask)" = 0077
         for payload in ({}, {"tweetID": "abc"}, {"tweetID": "5", "media_extended": "bad"}):
             converted = bot.vxtwitter_to_fxtwitter(payload)
             self.assertTrue(converted is None or bot.fxtwitter_media(converted) == [])
+
+    def test_vxtwitter_missing_post_page_is_not_logged_as_an_error(self):
+        response = MagicMock(status_code=200)
+        response.json.side_effect = bot.requests.JSONDecodeError("Expecting value", "<html>", 0)
+        with patch.object(bot, "http_session") as session, patch.object(bot.LOG, "exception") as exception, \
+             patch.object(bot.LOG, "info") as info:
+            session.return_value.get.return_value = response
+            self.assertIsNone(bot.fetch_vxtwitter("123"))
+            info.assert_called_once_with("vxTwitter has no post data")
+            exception.assert_not_called()
 
     def test_unexpected_source_http_failure_keeps_error_traceback(self):
         response = MagicMock(status_code=500)

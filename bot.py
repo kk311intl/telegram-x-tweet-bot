@@ -36,7 +36,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.3"
+APP_VERSION = "3.14.4"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -3216,6 +3216,10 @@ def fetch_vxtwitter(tweet_id: str) -> dict[str, Any] | None:
         else:
             LOG.exception("vxTwitter fallback failed")
         return None
+    except requests.JSONDecodeError:
+        # A missing post is answered with an HTML page and HTTP 200.
+        LOG.info("vxTwitter has no post data")
+        return None
     except (requests.RequestException, ValueError, TypeError):
         LOG.exception("vxTwitter fallback failed")
         return None
@@ -3233,7 +3237,8 @@ def vxtwitter_to_fxtwitter(payload: dict[str, Any]) -> dict[str, Any] | None:
             continue
         size = item.get("size") if isinstance(item.get("size"), dict) else {}
         media.append({
-            "type": item.get("type"),
+            # vxTwitter calls photos "image".
+            "type": "photo" if item.get("type") == "image" else item.get("type"),
             "url": item.get("url"),
             "thumbnail_url": item.get("thumbnail_url"),
             "width": size.get("width"),
@@ -6061,6 +6066,7 @@ class Bot:
         stage = self.acl.job_stage(chat_id, message_id)
         if stage == "documents":
             return
+        started = time.monotonic()
         preferences = self.usage_preferences(user_id)
         if not media_disk_available():
             raise RuntimeError("Media storage is temporarily unavailable")
@@ -6076,6 +6082,7 @@ class Bot:
         if fresh and root_tweet and fxtwitter_media(root_tweet):
             if self._deliver_cached(chat_id, message_id, user_id, root_tweet, tweet_id,
                                     (author, author_url, text, effective_url)):
+                LOG.info("Post handled: method=Telegram cache seconds=%.1f", time.monotonic() - started)
                 return
             stage = self.acl.job_stage(chat_id, message_id)
             fresh = not stage and not self.acl.job_batches(chat_id, message_id)
@@ -6093,7 +6100,8 @@ class Bot:
                     download_fxtwitter_media(root_tweet, directory, outcomes=outcomes)
                 )
                 if files:
-                    method = "vxTwitter 直連" if root_tweet.get("source") == "vxtwitter" else "FxTwitter 直連"
+                    source_name = "vxTwitter" if root_tweet.get("source") == "vxtwitter" else "FxTwitter"
+                    method = f"{source_name} 直連"
                     source_files = {}
                     for path in files:
                         match = re.fullmatch(r"fxtwitter_(\d+)\.[A-Za-z0-9]+", path.name)
@@ -6115,7 +6123,7 @@ class Bot:
                                 source_files[index] = path
                                 if outcomes.get(index) == "oversized":
                                     fallback_oversized_videos -= 1
-                                method = "FxTwitter + gallery-dl"
+                                method = f"{source_name} + gallery-dl"
                         files = [source_files[index] for index in sorted(source_files)]
                         if len(source_files) == len(fxtwitter_media(root_tweet)):
                             fallback_oversized_videos = 0
@@ -6227,6 +6235,8 @@ class Bot:
                     })
             if not self.can_process(user_id):
                 return
+            LOG.info("Post handled: method=%s media=%s/%s previews_sent=%s seconds=%.1f", method or "none", len(files),
+                     len(fxtwitter_media(root_tweet or {})), previews_sent, time.monotonic() - started)
             oversized_video_count = sum(reason == "video_oversized" for _, reason in rejected) + fallback_oversized_videos
             if oversized_video_count:
                 self.api.send_message(
