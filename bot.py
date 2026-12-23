@@ -36,7 +36,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.4"
+APP_VERSION = "3.14.5"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -457,6 +457,7 @@ def validate_runtime_settings(values: dict) -> dict:
     return result
 
 HTTP_LOCAL = threading.local()
+TELEGRAM_IDLE_CONNECTION_SECONDS = 60
 MEDIA_DISK_LOCK = threading.Lock()
 ACTIVE_MEDIA_DIRS: set[Path] = set()
 
@@ -2535,8 +2536,17 @@ class TelegramAPI:
         self.local = threading.local()
 
     def session(self) -> requests.Session:
+        now = time.monotonic()
+        # A long-idle connection may already be dead without this side knowing.
+        # Replace it before sending: resending afterwards could post twice.
+        if hasattr(self.local, "session") and (
+            now - getattr(self.local, "last_used", now) > TELEGRAM_IDLE_CONNECTION_SECONDS
+        ):
+            self.local.session.close()
+            del self.local.session
         if not hasattr(self.local, "session"):
             self.local.session = new_http_session()
+        self.local.last_used = now
         return self.local.session
 
     def call(
@@ -2574,6 +2584,9 @@ class TelegramAPI:
                 raise RuntimeError(
                     f"Telegram {method} request failed: {type(error).__name__}"
                 ) from None
+            finally:
+                # Long polls and uploads count as use until they finish.
+                self.local.last_used = time.monotonic()
             try:
                 payload = response.json()
             except ValueError:

@@ -7256,6 +7256,77 @@ class PerformanceSafetyTests(unittest.TestCase):
         self.assertNotIn(token, str(raised.exception))
         self.assertIn("ConnectionError", str(raised.exception))
 
+    def test_long_idle_telegram_connection_is_replaced_before_sending(self):
+        delivered = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def handle(self):
+                try:
+                    super().handle()
+                except ConnectionError:
+                    pass  # The client closes replaced connections.
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                if getattr(self, "used", False):
+                    # A reused connection turns out to be dead.
+                    self.close_connection = True
+                    return
+                self.used = True
+                delivered.append(self.client_address)
+                body = b'{"ok": true, "result": {"message_id": 1}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        for idle, succeeds in ((bot.TELEGRAM_IDLE_CONNECTION_SECONDS + 1, True), (0, False)):
+            for upload in (False, True):
+                with self.subTest(idle=idle, upload=upload), ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    server.daemon_threads = True
+                    bot.threading.Thread(target=server.serve_forever, daemon=True).start()
+                    delivered.clear()
+                    api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
+                    api.base = f"http://127.0.0.1:{server.server_port}/bot"
+                    try:
+                        api.call("sendMessage", {"chat_id": 100, "text": "first"})
+                        api.local.last_used -= idle
+                        files = {"photo": ("a.jpg", io.BytesIO(b"image"), "image/jpeg")} if upload else None
+                        if succeeds:
+                            api.call("sendPhoto", {"chat_id": 100}, files=files)
+                            self.assertEqual(len(set(delivered)), 2)
+                        else:
+                            # Recently used connections are kept, and a failure is never resent.
+                            with self.assertRaisesRegex(RuntimeError, "ConnectionError"):
+                                api.call("sendPhoto", {"chat_id": 100}, files=files)
+                            self.assertEqual(len(delivered), 1)
+                    finally:
+                        api.session().close()
+                        server.shutdown()
+
+    def test_time_spent_waiting_for_telegram_is_not_idle_time(self):
+        api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"ok": True, "result": []}
+        clock = [1000.0]
+
+        def long_poll(*_args, **_kwargs):
+            clock[0] += bot.TELEGRAM_IDLE_CONNECTION_SECONDS + 30
+            return response
+
+        session = MagicMock(post=MagicMock(side_effect=long_poll))
+        with patch.object(bot, "new_http_session", return_value=session) as create, \
+                patch.object(bot.time, "monotonic", side_effect=lambda: clock[0]):
+            api.call("getUpdates")
+            api.call("getUpdates")
+        create.assert_called_once_with()
+        session.close.assert_not_called()
+
     def test_telegram_429_retries_once_using_retry_after(self):
         api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
         limited = MagicMock(status_code=429)
