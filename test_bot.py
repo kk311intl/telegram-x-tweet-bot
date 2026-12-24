@@ -7324,6 +7324,17 @@ class PerformanceSafetyTests(unittest.TestCase):
                     api.session().close()
                     server.shutdown()
 
+    def test_prepare_image_accepts_only_supported_photo_formats(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(bot.LOG, "exception"):
+            for name in ("JPEG", "PNG", "WEBP"):
+                path = Path(folder) / f"{name}.jpg"
+                bot.Image.new("RGB", (3000, 100)).save(path, name)
+                self.assertNotEqual(bot.prepare_image(path), path, name)
+            for name in ("TIFF", "BMP", "GIF"):
+                path = Path(folder) / f"{name}.jpg"
+                bot.Image.new("RGB", (3000, 100)).save(path, name)
+                self.assertEqual(bot.prepare_image(path), path, name)
+
     def test_network_error_chain_names_causes_without_their_text(self):
         reset = BrokenPipeError(bot.errno.EPIPE, "secret-token")
         error = bot.requests.ConnectionError(

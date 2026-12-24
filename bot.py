@@ -37,7 +37,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.6"
+APP_VERSION = "3.14.7"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -3785,7 +3785,8 @@ def pad_extreme_photo_ratio(image: Image.Image) -> Image.Image:
 
 def prepare_image(path: Path) -> Path:
     try:
-        with Image.open(path) as image:
+        # Never let a disguised file reach another format's decoder.
+        with Image.open(path, formats=("JPEG", "PNG", "WEBP")) as image:
             orientation = int(image.getexif().get(274, 1) or 1)
             if (
                 orientation == 1
