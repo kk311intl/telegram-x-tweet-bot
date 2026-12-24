@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import errno
 import html
 import hashlib
 import ipaddress
@@ -36,7 +37,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.5"
+APP_VERSION = "3.14.6"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -457,7 +458,6 @@ def validate_runtime_settings(values: dict) -> dict:
     return result
 
 HTTP_LOCAL = threading.local()
-TELEGRAM_IDLE_CONNECTION_SECONDS = 60
 MEDIA_DISK_LOCK = threading.Lock()
 ACTIVE_MEDIA_DIRS: set[Path] = set()
 
@@ -2520,6 +2520,20 @@ def telegram_upload_failed_before_delivery(method: str, payload: dict[str, Any])
     return method != "sendMediaGroup" or re.search(r"failed to send message #1\b", description) is not None
 
 
+def network_error_chain(error: BaseException) -> str:
+    """Name each nested error without its text, which may contain the bot token."""
+    names: list[str] = []
+    current: Any = error
+    while isinstance(current, BaseException) and len(names) < 6:
+        code = getattr(current, "errno", None)
+        names.append(type(current).__name__ + (
+            f"[{errno.errorcode.get(code, code)}]" if type(code) is int else ""
+        ))
+        nested = [getattr(current, "reason", None), *current.args, current.__cause__, current.__context__]
+        current = next((item for item in nested if isinstance(item, BaseException)), None)
+    return " < ".join(names)
+
+
 class TelegramAPIError(RuntimeError):
     def __init__(self, method: str, status_code: int, description: str = "") -> None:
         self.method = method
@@ -2536,17 +2550,8 @@ class TelegramAPI:
         self.local = threading.local()
 
     def session(self) -> requests.Session:
-        now = time.monotonic()
-        # A long-idle connection may already be dead without this side knowing.
-        # Replace it before sending: resending afterwards could post twice.
-        if hasattr(self.local, "session") and (
-            now - getattr(self.local, "last_used", now) > TELEGRAM_IDLE_CONNECTION_SECONDS
-        ):
-            self.local.session.close()
-            del self.local.session
         if not hasattr(self.local, "session"):
             self.local.session = new_http_session()
-        self.local.last_used = now
         return self.local.session
 
     def call(
@@ -2562,6 +2567,8 @@ class TelegramAPI:
             permission = CURRENT_MEDIA_PERMISSION.get()
             if files and permission is not None and not permission():
                 raise MediaPermissionRevoked()
+            body = None
+            started = time.monotonic()
             try:
                 if files:
                     for handle, position in positions:
@@ -2581,12 +2588,17 @@ class TelegramAPI:
             except requests.RequestException as error:
                 # requests includes the full URL (and therefore the bot token) in
                 # its exception text. Never allow that URL into journald.
-                raise RuntimeError(
-                    f"Telegram {method} request failed: {type(error).__name__}"
-                ) from None
-            finally:
-                # Long polls and uploads count as use until they finish.
-                self.local.last_used = time.monotonic()
+                detail = f"{network_error_chain(error)}; {time.monotonic() - started:.1f}s"
+                if body is not None:
+                    read = sum(handle.tell() - position for handle, position in positions)
+                    detail += f"; read {read}/{body.len} bytes"
+                    # Telegram cannot act on a request whose end was never sent,
+                    # so this retry cannot duplicate a message.
+                    if attempt == 0 and not body.finished and isinstance(error, requests.ConnectionError):
+                        LOG.warning("Telegram %s upload was cut off; retrying once: %s", method, detail)
+                        time.sleep(1)
+                        continue
+                raise RuntimeError(f"Telegram {method} request failed: {detail}") from None
             try:
                 payload = response.json()
             except ValueError:
