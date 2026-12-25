@@ -37,10 +37,11 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.14.7"
+APP_VERSION = "3.15.0"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
+MENU_DELETE_SECONDS = 48 * 60 * 60
 TMP_DIR = STATE_DIR / "tmp"
 COOKIES_PATH = STATE_DIR / "cookies.txt"
 COOKIE_ALERT_PATH = STATE_DIR / "cookie-alert.json"
@@ -564,6 +565,58 @@ def save_update_offset(offset: int, path: Path = UPDATE_OFFSET_PATH) -> None:
     atomic_write_text(path, json.dumps({"offset": max(0, int(offset))}) + "\n")
 
 
+class MenuHistory:
+    """Menus still to be deleted per private chat; the last entry is the open one."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.chats: dict[str, list[list[int]]] = {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not all(
+                isinstance(menus, list) and all(
+                    isinstance(menu, list) and len(menu) == 2
+                    and all(type(value) is int and value > 0 for value in menu)
+                    for menu in menus
+                ) for menus in data.values()
+            ):
+                raise ValueError("invalid menu history")
+            self.chats = data
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, RecursionError):
+            LOG.warning("Menu history unavailable; starting a new record")
+
+    def _save(self) -> None:
+        try:
+            atomic_write_text(self.path, json.dumps(self.chats) + "\n")
+        except OSError as error:
+            # Cosmetic state must never make an update count as unhandled.
+            LOG.warning("Could not save the menu history: %s", error)
+
+    def opened(self, chat_id: int, message_id: int) -> list[int]:
+        """Record a new menu and return the older ones Telegram still lets us delete."""
+        now = int(time.time())
+        with self.lock:
+            # Telegram refuses to delete anything older than 48 hours.
+            self.chats = {
+                chat: kept for chat, menus in self.chats.items()
+                if (kept := [menu for menu in menus if now - menu[1] < MENU_DELETE_SECONDS])
+            }
+            menus = self.chats.setdefault(str(chat_id), [])
+            older = [menu[0] for menu in menus if menu[0] != message_id]
+            menus.append([message_id, now])
+            self._save()
+        return older
+
+    def deleted(self, chat_id: int, message_id: int) -> None:
+        with self.lock:
+            menus = self.chats.get(str(chat_id), [])
+            menus[:] = [menu for menu in menus if menu[0] != message_id]
+            self._save()
+
+
 def media_disk_available() -> bool:
     try:
         if TMP_DIR.is_symlink():
@@ -657,7 +710,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n成人内容的推文取得更快，文字也会一起显示。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中打开新菜单后，上一个菜单会移除。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -704,7 +757,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n成人內容的貼文取得更快，文字也會一起顯示。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中開啟新選單後，上一個選單會移除。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -751,7 +804,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nAdult posts now load faster and include their text.",
+        "recent_updates": f"What's new · {APP_VERSION}\nIn private chats, opening a new menu now removes the previous one.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -798,7 +851,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n成人向けの投稿を速く取得できるようになり、本文も表示します。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n個別チャットで新しいメニューを開くと、前のメニューは削除されます。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -999,6 +1052,7 @@ ADMIN_TEXT = {
     ),
     "invalid_menu": ("無效選單。", "Invalid menu.", "無効なメニューです。", "无效菜单。"),
     "invalid_action": ("無效操作。", "Invalid action.", "無効な操作です。", "无效操作。"),
+    "menu_closed": ("這個選單已關閉，請使用最新的選單。", "This menu is closed. Use the latest one.", "このメニューは閉じられました。最新のメニューを使ってください。", "这个菜单已关闭，请使用最新的菜单。"),
     "private_only": ("管理功能只允許在 Bot 私聊使用。", "Management is available only in a private chat with the bot.", "管理機能は Bot との個別チャットでのみ利用できます。", "管理功能只允许在 Bot 私聊使用。"),
     "owner_only_cookies": ("Cookies 只允許所有者管理。", "Only the owner can manage Cookies.", "Cookies を管理できるのは所有者のみです。", "Cookies 只允许所有者管理。"),
     "admin_only": ("只有管理員可以執行此操作。", "Only administrators can do this.", "この操作は管理者のみ実行できます。", "只有管理员可以执行此操作。"),
@@ -2711,6 +2765,12 @@ class TelegramAPI:
             raise
         return True
 
+    def delete_message(self, chat_id: int, message_id: int) -> None:
+        self.call(
+            "deleteMessage", {"chat_id": chat_id, "message_id": message_id},
+            timeout=(2, 5), retry_rate_limit=False,
+        )
+
     def configure_commands(self) -> None:
         command_sets = {
             "": [
@@ -4066,7 +4126,7 @@ class Bot:
             thread_name_prefix="inline-worker",
         )
         # One thread keeps its Telegram connection alive for cosmetic chat
-        # actions, so media jobs never wait for that round trip.
+        # actions and menu cleanup, so media jobs never wait for that round trip.
         self.action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-action")
         self.inline_slots = threading.BoundedSemaphore(INLINE_MAX_PENDING)
         self.inline_futures_lock = threading.Lock()
@@ -4088,6 +4148,7 @@ class Bot:
         self.media_cache: dict[str, dict[str, Any]] = {}
         self.started_at = time.time()
         self.last_disk_cleanup = 0.0
+        self.menus = MenuHistory(self.acl.path.parent / "menus.json")
         self.traffic = TrafficWindow(self.acl.path.parent / "traffic.json")
         self.traffic_worker = threading.Thread(target=self.traffic.record, args=(self.stop_event,),
                                                daemon=True, name="traffic-recorder")
@@ -4189,6 +4250,37 @@ class Bot:
             self.action_executor.submit(send)
         except RuntimeError:
             pass  # The executor is shutting down; the action is cosmetic.
+
+    def send_menu(
+        self, chat_id: int, text: str, reply_to: int | None,
+        keyboard: dict[str, Any], **options: Any,
+    ) -> None:
+        """Send a menu, then remove the previous one from the same private chat.
+
+        Notifications are sent directly instead, so they are never removed.
+        """
+        sent = self.api.send_message(chat_id, text, reply_to, keyboard, **options)
+        message_id = sent.get("message_id") if isinstance(sent, dict) else None
+        if type(message_id) is not int or not is_telegram_user_id(chat_id):
+            return  # Group menus are shared, so they stay.
+        for older in self.menus.opened(chat_id, message_id):
+            try:
+                self.action_executor.submit(self._delete_menu, chat_id, older)
+            except RuntimeError:
+                return  # Shutting down; the next menu tries again.
+
+    def _delete_menu(self, chat_id: int, message_id: int) -> None:
+        try:
+            self.api.delete_message(chat_id, message_id)
+        except TelegramAPIError as error:
+            if error.status_code not in {400, 403}:
+                LOG.warning("Could not delete an old menu: %s", error)
+                return
+            # Already gone, too old, or the bot is blocked: do not try again.
+        except Exception as error:
+            LOG.warning("Could not delete an old menu: %s", error)
+            return
+        self.menus.deleted(chat_id, message_id)
 
     def _sync_metadata(self) -> None:
         for configure in (self.api.configure_commands, self.api.configure_profile):
@@ -4321,7 +4413,7 @@ class Bot:
                 self.handle_document(chat_id, message_id, user_id, document)
             else:
                 self.api.set_reaction(chat_id, message_id, "🤔")
-                self.api.send_message(
+                self.send_menu(
                     chat_id, public_text(language, "url_only"), message_id,
                     start_keyboard(language, is_admin, self.acl.is_allowed(user_id)),
                 )
@@ -4353,13 +4445,13 @@ class Bot:
                     return
                 self.pending_default_quotas[user_id] = None
                 if not re.fullmatch(r"[0-9]{1,6}", text) or not 1 <= int(text) <= MAX_DAILY_LIMIT:
-                    self.api.send_message(
+                    self.send_menu(
                         chat_id, admin_text("default_limit_range"), message_id, quota_input_keyboard()
                     )
                     return
                 limit = int(text)
                 self.pending_default_quotas[user_id] = limit
-                self.api.send_message(
+                self.send_menu(
                     chat_id,
                     admin_text("default_limit_confirm").format(limit=limit),
                     message_id,
@@ -4378,16 +4470,16 @@ class Bot:
                 match = re.fullmatch(r"([0-9]{1,6})\s+([0-9]{1,6})", text)
                 source, target = (int(value) for value in match.groups()) if match else (0, 0)
                 if not (1 <= source <= MAX_DAILY_LIMIT and 1 <= target <= MAX_DAILY_LIMIT) or source == target:
-                    self.api.send_message(chat_id, admin_text("bulk_quota_range"), message_id, quota_input_keyboard())
+                    self.send_menu(chat_id, admin_text("bulk_quota_range"), message_id, quota_input_keyboard())
                     return
                 targets = self.acl.bulk_quota_targets(source)
                 if not targets:
                     self.pending_bulk_quotas.pop(user_id, None)
-                    self.api.send_message(chat_id, admin_text("no_filtered_users"), message_id,
+                    self.send_menu(chat_id, admin_text("no_filtered_users"), message_id,
                                           quota_management_keyboard(self.acl.default_daily_limit))
                     return
                 self.pending_bulk_quotas[user_id] = (source, target, targets)
-                self.api.send_message(
+                self.send_menu(
                     chat_id, admin_text("bulk_quota_confirm").format(source=source, target=target, count=len(targets)),
                     message_id, quota_input_keyboard(f"bulkquota:{source}:{target}"),
                 )
@@ -4409,7 +4501,7 @@ class Bot:
                 if not is_telegram_user_id(target):
                     raise ValueError
             except ValueError:
-                self.api.send_message(
+                self.send_menu(
                     chat_id,
                     {"zh": "User ID 必須是 1 至 2^52-1 的正整數。請重新點選「權限修改」。", "en": "User ID must be between 1 and 2^52-1. Select Change access again.", "ja": "User ID は 1～2^52-1 の整数にしてください。「権限変更」をもう一度選んでください。", "zh-cn": ("User ID 必须是 1 至 2^52-1 的正整数。请重新点选「权限修改」。")}[ui_language()],
                     message_id,
@@ -4417,7 +4509,7 @@ class Bot:
                 )
                 return
             if is_owner and not self.acl.has_user(target):
-                self.api.send_message(
+                self.send_menu(
                     chat_id,
                     {"zh": f"資料庫中沒有 User ID {target}。\n確認以每日額度 {self.acl.default_daily_limit} 建立此用戶？", "en": f"User ID {target} is not in the database.\nCreate with a daily limit of {self.acl.default_daily_limit}?", "ja": f"User ID {target} はデータベースにありません。\n1日の上限 {self.acl.default_daily_limit} で作成しますか？", "zh-cn": (f"数据库中没有 User ID {target}。\n确认以每日额度 {self.acl.default_daily_limit} 建立此用户？")}[ui_language()],
                     message_id,
@@ -4458,7 +4550,7 @@ class Bot:
                         )
                         return
                 if not self.acl.has_user(target):
-                    self.api.send_message(
+                    self.send_menu(
                         chat_id,
                         {"zh": f"資料庫中沒有 User ID {target}。\n確認以每日額度 {quota} 建立此用戶？", "en": f"User ID {target} is not in the database.\nCreate with a daily limit of {quota}?", "ja": f"User ID {target} はデータベースにありません。\n1日の上限 {quota} で作成しますか？", "zh-cn": (f"数据库中没有 User ID {target}。\n确认以每日额度 {quota} 建立此用户？")}[ui_language()],
                         message_id,
@@ -4474,7 +4566,7 @@ class Bot:
                     current_label = (
                         admin_text("admin_unlimited") if current_quota is None else str(current_quota)
                     )
-                    self.api.send_message(
+                    self.send_menu(
                         chat_id,
                         {"zh": f"確認修改 User ID {target} 的權限？\n目前：{current_label}\n新值：{quota}", "en": f"Change access for User ID {target}?\nCurrent: {current_label}\nNew: {quota}", "ja": f"User ID {target} の権限を変更しますか？\n現在：{current_label}\n新しい値：{quota}", "zh-cn": (f"确认修改 User ID {target} 的权限？\n目前：{current_label}\n新值：{quota}")}[ui_language()],
                         message_id,
@@ -4493,7 +4585,7 @@ class Bot:
                 if is_allowed
                 else access_request_text(user_id, language)
             )
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 text,
                 message_id,
@@ -4520,7 +4612,7 @@ class Bot:
                 return
             if self.acl.claim(user_id, argument):
                 self.api.configure_commands()
-                self.api.send_message(
+                self.send_menu(
                     chat_id, {"zh": "所有者設定完成，管理選單已載入。", "en": "Owner configured. Management menu loaded.", "ja": "所有者を設定し、管理メニューを表示しました。", "zh-cn": ("所有者设置完成，管理菜单已加载。")}[ui_language()], message_id, owner_keyboard()
                 )
             else:
@@ -4548,7 +4640,7 @@ class Bot:
         }:
             if not is_admin:
                 if command == "/help":
-                    self.api.send_message(
+                    self.send_menu(
                         chat_id,
                         public_help_text(language),
                         message_id,
@@ -4561,7 +4653,7 @@ class Bot:
                     is_admin,
                     self.acl.is_allowed(user_id),
                 )
-                self.api.send_message(
+                self.send_menu(
                     chat_id,
                     (
                         public_text(language, "start_allowed")
@@ -4583,7 +4675,7 @@ class Bot:
                 "/cookiehelp",
                 "/clearcookies",
             } and not is_owner:
-                self.api.send_message(
+                self.send_menu(
                     chat_id,
                     admin_text("owner_only_cookies"),
                     message_id,
@@ -4597,7 +4689,7 @@ class Bot:
             return
 
         if not self.acl.is_allowed(user_id):
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 access_request_text(user_id, language),
                 message_id,
@@ -4919,7 +5011,7 @@ class Bot:
         is_owner = actor_id == self.acl.owner_id
         result = self.user_search_result(target, actor_id)
         if result is None:
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 {
                     "zh": f"找不到 User ID {target}。此用戶可能尚未與 Bot 互動。",
@@ -4932,7 +5024,7 @@ class Bot:
             )
             return
         text, keyboard = result
-        self.api.send_message(chat_id, text, message_id, keyboard, parse_mode="HTML")
+        self.send_menu(chat_id, text, message_id, keyboard, parse_mode="HTML")
 
     def system_status_text(self, viewer_id: int) -> str:
         with language_scope(self.acl.language(viewer_id)):
@@ -5012,7 +5104,15 @@ class Bot:
     def handle_callback(self, callback: dict[str, Any]) -> None:
         user_id = int((callback.get("from") or {}).get("id", 0) or 0)
         with language_scope(self.acl.language(user_id)):
-            self._handle_callback(callback)
+            try:
+                self._handle_callback(callback)
+            except TelegramAPIError as error:
+                if "message to edit not found" not in error.description.lower():
+                    raise
+                # The button belonged to a menu that a newer one has replaced,
+                # so the user never saw a prompt it may have started.
+                self.clear_pending_input(user_id)
+                self.api.answer_callback(str(callback.get("id") or ""), admin_text("menu_closed"), alert=True)
 
     def _handle_callback(self, callback: dict[str, Any]) -> None:
         sender = callback.get("from") or {}
@@ -5620,7 +5720,7 @@ class Bot:
             )
             return
         if user_id not in self.pending_cookie_uploads:
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 {"zh": "請先點選「匯入 Cookies」，再上傳 Netscape 格式 cookies.txt。", "en": "Select Import Cookies before uploading a Netscape-format cookies.txt file.", "ja": "先に Cookies を取り込むを選択し、Netscape 形式の cookies.txt をアップロードしてください。", "zh-cn": ("请先点选「导入 Cookies」，再上传 Netscape 格式 cookies.txt。")}[ui_language()],
                 message_id,
@@ -5630,7 +5730,7 @@ class Bot:
         file_size = int(document.get("file_size", 0) or 0)
         file_id = str(document.get("file_id", ""))
         if not file_id or file_size > MAX_COOKIE_BYTES:
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 {"zh": "Cookies 檔案無效或超過 1 MB。", "en": "Invalid Cookies file or larger than 1 MB.", "ja": "Cookies ファイルが無効か、1 MB を超えています。", "zh-cn": ("Cookies 文件无效或超过 1 MB。")}[ui_language()],
                 message_id,
@@ -5649,7 +5749,7 @@ class Bot:
                 "只接受 Netscape 格式的 cookies.txt。": "cookie_netscape",
                 "檔案中找不到 X/Twitter 的有效 Cookie 記錄。": "cookie_no_x",
             }.get(str(error), "cookie_invalid")
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 admin_text("cookie_import_failed").format(reason=admin_text(error_key)),
                 message_id,
@@ -5657,7 +5757,7 @@ class Bot:
             )
             return
         self.pending_cookie_uploads.discard(user_id)
-        self.api.send_message(
+        self.send_menu(
             chat_id,
             {"zh": "X/Twitter Cookies 已匯入並立即生效。Telegram 中的原始文件可自行刪除。", "en": "X/Twitter Cookies imported and active. You can delete the original document from Telegram.", "ja": "X/Twitter の Cookies を取り込み、すぐに反映しました。Telegram の元ファイルは削除できます。", "zh-cn": ("X/Twitter Cookies 已导入并立即生效。Telegram 中的原始文件可自行删除。")}[ui_language()],
             message_id,
@@ -5682,7 +5782,7 @@ class Bot:
         is_owner = actor_id == self.acl.owner_id
         if command == "/menu":
             self.pending_user_searches.discard(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 admin_text("menu_ready"),
                 message_id,
@@ -5690,12 +5790,12 @@ class Bot:
             )
         elif command == "/usermenu":
             self.pending_user_searches.discard(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id, admin_text("users"), message_id, user_menu_keyboard(is_owner)
             )
         elif command == "/cookiemenu":
             self.pending_user_searches.discard(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 admin_text("cookies"),
                 message_id,
@@ -5733,7 +5833,7 @@ class Bot:
         elif command == "/users":
             records = self.acl.records()
             text, keyboard, _ = self.users_page(records, 0)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 text,
                 message_id,
@@ -5746,10 +5846,10 @@ class Bot:
                 self.api.send_message(chat_id, admin_text("no_requests"), message_id)
             else:
                 text, keyboard, _ = self.pending_page(records, 0)
-                self.api.send_message(chat_id, text, message_id, keyboard)
+                self.send_menu(chat_id, text, message_id, keyboard)
         elif command == "/finduser":
             self.pending_user_searches.add(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 admin_text("find_user"),
                 message_id,
@@ -5783,14 +5883,14 @@ class Bot:
                 message_id,
             )
         elif command == "/status":
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 self.system_status_text(actor_id),
                 message_id,
                 status_keyboard(is_owner),
             )
         elif command == "/help":
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 public_help_text(ui_language()),
                 message_id,
@@ -5799,14 +5899,14 @@ class Bot:
             )
         elif command == "/cookies":
             self.pending_cookie_uploads.add(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 cookie_upload_text(),
                 message_id,
                 cookie_menu_keyboard(self.acl.ordinary_user_cookies_enabled),
             )
         elif command == "/cookiehelp":
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 cookie_help_text(),
                 message_id,
@@ -5816,7 +5916,7 @@ class Bot:
             COOKIES_PATH.unlink(missing_ok=True)
             COOKIE_ALERT_PATH.unlink(missing_ok=True)
             self.pending_cookie_uploads.discard(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 admin_text("cookie_cleared"),
                 message_id,
@@ -5824,11 +5924,11 @@ class Bot:
             )
         elif command == "/cancel":
             self.clear_pending_input(actor_id)
-            self.api.send_message(
+            self.send_menu(
                 chat_id, admin_text("cancelled"), message_id, owner_keyboard()
             )
         else:
-            self.api.send_message(
+            self.send_menu(
                 chat_id,
                 public_help_text(ui_language()),
                 message_id,

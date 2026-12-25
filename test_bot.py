@@ -4206,6 +4206,166 @@ class CookieTests(unittest.TestCase):
             self.assertTrue(bot.cookie_alert_due(path, now=186_400))
 
 
+class MenuCleanupTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = bot.ACLStore(self.root / "acl.json", 100)
+        self.store.add(300)
+        self.store.set_language(100, "zh")
+        self.api = MagicMock()
+        self.sent = []
+
+        def send(chat_id, text, *args, **kwargs):
+            self.sent.append((chat_id, text))
+            return {"message_id": 1000 + len(self.sent)}
+
+        self.api.send_message.side_effect = send
+        self.service = self.make_service()
+
+    def make_service(self):
+        service = bot.Bot(self.api, self.store)
+        # Run background deletions at once, in order.
+        service.action_executor.shutdown()
+        service.action_executor = MagicMock()
+        service.action_executor.submit.side_effect = lambda function, *args: function(*args)
+        self.addCleanup(service.inline_executor.shutdown)
+        return service
+
+    def message(self, text, user_id=100, chat_id=None, service=None):
+        (service or self.service).handle_update({"message": {
+            "message_id": 7, "from": {"id": user_id}, "chat": {"id": chat_id or user_id}, "text": text,
+        }})
+
+    def deletions(self):
+        return [call.args for call in self.api.delete_message.call_args_list]
+
+    def test_new_menu_removes_only_the_previous_one_for_every_role(self):
+        for user_id, commands in ((100, ("/start", "/menu", "/status", "/help", "/users", "/cookiemenu")),
+                                  (300, ("/start", "/help", "/menu")), (400, ("/start", "hello"))):
+            with self.subTest(user_id=user_id):
+                self.api.delete_message.reset_mock()
+                first = 1001 + len(self.sent)
+                for command in commands:
+                    self.message(command, user_id)
+                self.assertEqual(self.deletions(), [
+                    (user_id, first + index) for index in range(len(commands) - 1)
+                ])
+
+    def test_previous_menu_is_deleted_only_after_the_new_one_was_sent(self):
+        self.message("/start")
+        events = []
+        send = self.api.send_message.side_effect
+        self.api.send_message.side_effect = lambda *a, **k: (events.append("send"), send(*a, **k))[1]
+        self.api.delete_message.side_effect = lambda *a: events.append("delete")
+        self.message("/menu")
+        self.assertEqual(events, ["send", "delete"])
+
+        self.api.delete_message.reset_mock()
+        self.api.send_message.side_effect = RuntimeError("offline")
+        with self.assertRaises(RuntimeError):
+            self.message("/menu")
+        self.api.delete_message.assert_not_called()
+
+    def test_input_prompts_are_replaced_by_the_next_step(self):
+        self.message("/finduser")
+        self.message("300")
+        self.assertEqual(self.deletions(), [(100, 1001)])
+        self.message("/cookies")
+        self.service.handle_document(100, 8, 100, {"file_id": "", "file_size": 1})
+        self.assertEqual(self.deletions(), [(100, 1001), (100, 1002), (100, 1003)])
+
+    def test_group_menus_notices_and_plain_replies_stay(self):
+        self.message("/start", 300, -500)
+        self.message("/start", 300, -500)
+        self.message("/start")
+        self.message("/id")
+        self.message("not a post")
+        with patch.object(self.store, "usage_summary", return_value=(0, 0)), \
+                patch.object(bot, "DAILY_REPORT_HOUR", bot.DAILY_RESET_HOUR + 1):
+            self.service._send_daily_report(force=True)
+        with patch.object(bot, "cookie_alert_due", return_value=True), patch.object(bot, "record_cookie_alert"):
+            self.service.notify_cookie_failure()
+        self.api.delete_message.assert_not_called()
+        self.assertEqual(len(self.sent), 7)
+        self.message("/menu")
+        # Only the menu from /start goes; nothing sent in between is touched.
+        self.assertEqual(self.deletions(), [(100, 1003)])
+
+    def test_previous_menu_is_still_known_after_a_restart(self):
+        self.message("/start")
+        self.message("/menu", service=self.make_service())
+        self.assertEqual(self.deletions(), [(100, 1001)])
+
+    def test_temporary_failures_are_retried_and_final_ones_are_not(self):
+        cases = (
+            (RuntimeError("offline"), True),
+            (bot.TelegramAPIError("deleteMessage", 429, "Too Many Requests"), True),
+            (bot.TelegramAPIError("deleteMessage", 502, "Bad Gateway"), True),
+            (bot.TelegramAPIError("deleteMessage", 400, "message to delete not found"), False),
+            (bot.TelegramAPIError("deleteMessage", 403, "bot was blocked by the user"), False),
+        )
+        for error, retried in cases:
+            with self.subTest(error=str(error)):
+                self.message("/start")
+                old = 1000 + len(self.sent)
+                self.api.delete_message.side_effect = error
+                self.message("/start")
+                self.api.delete_message.reset_mock(side_effect=True)
+                self.message("/start")
+                self.assertEqual((100, old) in self.deletions(), retried)
+                self.assertIn((100, old + 1), self.deletions())
+                self.assertEqual([menu[0] for menu in self.service.menus.chats["100"]], [old + 2])
+
+    def test_menus_past_the_telegram_limit_are_forgotten(self):
+        with patch.object(bot.time, "time", return_value=1_000_000):
+            self.service.menus.opened(100, 1)
+            self.service.menus.opened(300, 2)
+        with patch.object(bot.time, "time", return_value=1_000_000 + bot.MENU_DELETE_SECONDS - 1):
+            self.assertEqual(self.service.menus.opened(100, 3), [1])
+        with patch.object(bot.time, "time", return_value=1_000_000 + bot.MENU_DELETE_SECONDS):
+            self.assertEqual(self.service.menus.opened(100, 4), [3])
+        self.assertEqual(set(self.service.menus.chats), {"100"})
+
+    def test_damaged_or_unwritable_history_never_blocks_a_menu(self):
+        path = self.root / "menus.json"
+        for content in ("", "{", "[]", '{"100": 1}', '{"100": [[1]]}', '{"100": [[true, 2]]}', '{"100": [["1", 2]]}'):
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                self.assertEqual(bot.MenuHistory(path).chats, {})
+        with patch.object(bot, "atomic_write_text", side_effect=OSError("disk full")):
+            self.service.send_menu(100, "one", 1, {})
+            self.service.send_menu(100, "two", 1, {})
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.deletions(), [(100, 1001)])
+
+    def test_button_on_a_removed_menu_explains_itself(self):
+        def press(data):
+            self.service.handle_update({"callback_query": {
+                "id": "press", "from": {"id": 100}, "data": data,
+                "message": {"message_id": 5, "chat": {"id": 100}},
+            }})
+
+        self.api.edit_message.side_effect = bot.TelegramAPIError(
+            "editMessageText", 400, "Bad Request: message to edit not found")
+        self.service.pending_user_searches.add(100)
+        press("nav:users")
+        self.api.answer_callback.assert_called_once_with(
+            "press", "這個選單已關閉，請使用最新的選單。", alert=True)
+        self.assertNotIn(100, self.service.pending_user_searches)
+        self.api.edit_message.side_effect = bot.TelegramAPIError("editMessageText", 400, "Bad Request: chat not found")
+        with self.assertRaises(bot.TelegramAPIError):
+            press("nav:users")
+
+    def test_delete_message_uses_a_short_request_without_waiting_for_limits(self):
+        api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
+        api.call = MagicMock(return_value=True)
+        api.delete_message(100, 10)
+        api.call.assert_called_once_with(
+            "deleteMessage", {"chat_id": 100, "message_id": 10}, timeout=(2, 5), retry_rate_limit=False)
+
+
 class MenuTests(unittest.TestCase):
     def test_back_buttons_are_brief_localized_and_keep_their_destinations(self):
         for language in bot.PUBLIC_TEXT:

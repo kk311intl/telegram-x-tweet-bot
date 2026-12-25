@@ -1,4 +1,4 @@
-# Telegram X／Twitter 貼文媒體 Bot · v3.14.7
+# Telegram X／Twitter 貼文媒體 Bot · v3.15.0
 
 [中文](#中文) / [日本語](#日本語) / [English](#english)
 
@@ -14,6 +14,8 @@ Demo: [@TwitterPreviewerBot](https://t.me/TwitterPreviewerBot)
 
 已接收的貼文會在原訊息加上 👀，處理結束後移除；無法識別的一般內容標示 🤔，並保留文字提示。
 輸入只採用第一個有效貼文網址，追蹤參數、媒體序號及後綴不會帶入處理或輸出。
+
+私聊中開啟新選單時，會在送出後移除上一個選單，等待輸入的提示亦同。貼文內容、通知、用戶自己的訊息及群組內的選單都會保留；Telegram 不允許刪除超過 48 小時的訊息，較早的選單會留在聊天中。
 
 「使用設定」的四個開關依序為推文連結、原檔輸出、NSFW 遮罩、節日彩蛋，預設開啟，按帳號保存，所有角色均可使用。最近更新顯示在同頁文字下方。關閉推文連結會隱藏預覽末尾的來源網址，作者名稱的超連結保留。來源標記為敏感的媒體預覽預設遮罩，固定加上 🙈；關閉遮罩不影響回應。FxTwitter 不提供時改由 vxTwitter 取得，只依 vxTwitter 的標記；它常不標示年齡限制貼文，這類貼文可能不會遮罩。這是來源標記，不是內容鑑定。Inline 的敏感內容在遮罩開啟時改用遮罩文字卡。
 
@@ -132,6 +134,8 @@ X/Twitter の単一投稿の URL を送ると、投稿者へのリンク、本�
 受け付けた投稿のメッセージに 👀 を付け、処理が終わると外します。通常の入力で内容を認識できない場合は 🤔 を付け、案内文も返信します。
 最初の有効な投稿URLだけを使い、追跡パラメーターやメディア番号などの後続部分は処理・出力に含めません。
 
+個別チャットで新しいメニューを開くと、送信後に前のメニューを削除します。入力待ちの案内も同様です。投稿の内容、通知、ユーザー自身のメッセージ、グループ内のメニューは残します。Telegram では48時間を過ぎたメッセージを削除できないため、それより古いメニューはチャットに残ります。
+
 「利用設定」の4つのスイッチは、投稿リンク・元ファイル・NSFW ぼかし・季節のリアクションの順に並びます。既定はオンで、所有者・管理者を含めアカウントごとに保存します。最近の更新は同じ画面の本文下部に表示します。投稿リンクをオフにするとプレビュー末尾の投稿URLを隠し、投稿者名のリンクは残します。配信元がセンシティブとしたプレビューは既定でぼかし、常に 🙈 を付けます。ぼかしをオフにしてもリアクションは付きます。FxTwitter が返さない投稿は vxTwitter から取得し、その表示だけに従います。vxTwitter は年齢制限付きの投稿を示さないことが多く、ぼかされない場合があります。内容の独自判定はしません。インライン共有では、ぼかしがオンのセンシティブな投稿は隠した本文のカードにします。
 
 季節のリアクションは処理中の元メッセージの 👀 だけを置き換えます。UTC の当日限定で、元日と西方教会の復活祭は 🎉、ハロウィーンは 🎃、クリスマスは 🎄。中国語のみ旧暦12月30日と1月1日も 🎉 にします。12月30日がない年は29日で代用しません。Telegram の通常リアクションでは卵が使えないため、復活祭は 🎉 にしています。旧暦は `lunardate` でローカル計算し、対応範囲の1900～2099年以外では旧暦の行事を適用しません。
@@ -248,6 +252,8 @@ Send a single X/Twitter post URL to receive a link to its author, text, images a
 
 Accepted posts get a 👀 reaction on the original message, removed when processing ends. Unrecognized ordinary input gets a 🤔 reaction as well as a text prompt.
 Only the first valid post URL is used; tracking parameters, media indexes and other suffixes are discarded before processing or output.
+
+Opening a new menu in a private chat removes the previous one once the new one is sent; prompts waiting for input are replaced the same way. Post content, notices, the user's own messages and menus in groups stay. Telegram does not allow deleting messages older than 48 hours, so older menus remain in the chat.
 
 Usage settings has four toggles, ordered as post links, original files, NSFW spoilers and holiday reactions. All default to on and are saved per account, including owners and administrators. What's new appears below the instructions on the same page. Turning post links off hides the trailing source URL in previews while keeping the author's name linked. Previews flagged as sensitive by the source are covered by default and always get 🙈, even with spoilers off. Posts that FxTwitter withholds come from vxTwitter and follow only its flag, which often misses age-restricted posts, so they may not be covered. This uses source flags rather than independent content classification. With spoilers enabled, sensitive inline results use a covered text card.
 
