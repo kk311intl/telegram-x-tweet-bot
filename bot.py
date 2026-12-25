@@ -37,11 +37,12 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.15.0"
+APP_VERSION = "3.16.0"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
-MENU_DELETE_SECONDS = 48 * 60 * 60
+MENU_IDLE_SECONDS = 10 * 60
+MENU_RETRY_SECONDS = 60
 TMP_DIR = STATE_DIR / "tmp"
 COOKIES_PATH = STATE_DIR / "cookies.txt"
 COOKIE_ALERT_PATH = STATE_DIR / "cookie-alert.json"
@@ -566,7 +567,10 @@ def save_update_offset(offset: int, path: Path = UPDATE_OFFSET_PATH) -> None:
 
 
 class MenuHistory:
-    """Menus still to be deleted per private chat; the last entry is the open one."""
+    """Private-chat menus waiting to be deleted.
+
+    Each entry is [command message ID or 0, menu message ID, deletion time].
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -575,14 +579,17 @@ class MenuHistory:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or not all(
-                isinstance(menus, list) and all(
-                    isinstance(menu, list) and len(menu) == 2
-                    and all(type(value) is int and value > 0 for value in menu)
+                re.fullmatch(r"[1-9][0-9]{0,15}", chat) and isinstance(menus, list) and all(
+                    isinstance(menu, list) and len(menu) in {2, 3}
+                    and all(type(value) is int and value >= 0 for value in menu)
                     for menu in menus
-                ) for menus in data.values()
+                ) for chat, menus in data.items()
             ):
                 raise ValueError("invalid menu history")
-            self.chats = data
+            # Version 3.15.0 stored [menu message ID, time sent].
+            self.chats = {chat: [
+                menu if len(menu) == 3 else [0, menu[0], menu[1] + MENU_IDLE_SECONDS] for menu in menus
+            ] for chat, menus in data.items()}
         except FileNotFoundError:
             pass
         except (OSError, ValueError, RecursionError):
@@ -595,25 +602,41 @@ class MenuHistory:
             # Cosmetic state must never make an update count as unhandled.
             LOG.warning("Could not save the menu history: %s", error)
 
-    def opened(self, chat_id: int, message_id: int) -> list[int]:
-        """Record a new menu and return the older ones Telegram still lets us delete."""
-        now = int(time.time())
+    def opened(self, chat_id: int, command_id: int, menu_id: int) -> None:
         with self.lock:
-            # Telegram refuses to delete anything older than 48 hours.
-            self.chats = {
-                chat: kept for chat, menus in self.chats.items()
-                if (kept := [menu for menu in menus if now - menu[1] < MENU_DELETE_SECONDS])
-            }
-            menus = self.chats.setdefault(str(chat_id), [])
-            older = [menu[0] for menu in menus if menu[0] != message_id]
-            menus.append([message_id, now])
+            self.chats.setdefault(str(chat_id), []).append(
+                [command_id, menu_id, int(time.time()) + MENU_IDLE_SECONDS])
             self._save()
-        return older
 
-    def deleted(self, chat_id: int, message_id: int) -> None:
+    def used(self, chat_id: int, menu_id: int) -> None:
+        """Restart the countdown of a menu whose button was pressed."""
         with self.lock:
             menus = self.chats.get(str(chat_id), [])
-            menus[:] = [menu for menu in menus if menu[0] != message_id]
+            for menu in menus:
+                if menu[1] == menu_id:
+                    menu[2] = int(time.time()) + MENU_IDLE_SECONDS
+                    self._save()
+                    return
+
+    def due(self) -> list[tuple[int, int, int]]:
+        """Return the (chat, command, menu) message IDs to delete now."""
+        now = int(time.time())
+        found = []
+        with self.lock:
+            for chat, menus in self.chats.items():
+                for menu in menus:
+                    if menu[2] <= now:
+                        found.append((int(chat), menu[0], menu[1]))
+                        menu[2] = now + MENU_RETRY_SECONDS  # Applies unless closed() follows.
+            if found:
+                self._save()
+        return found
+
+    def closed(self, chat_id: int, menu_id: int) -> None:
+        with self.lock:
+            menus = [menu for menu in self.chats.pop(str(chat_id), []) if menu[1] != menu_id]
+            if menus:
+                self.chats[str(chat_id)] = menus
             self._save()
 
 
@@ -710,7 +733,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中打开新菜单后，上一个菜单会移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中的菜单闲置 10 分钟后，会连同打开它的命令一起移除。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -757,7 +780,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中開啟新選單後，上一個選單會移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中的選單閒置 10 分鐘後，會連同開啟它的指令一起移除。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -804,7 +827,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nIn private chats, opening a new menu now removes the previous one.",
+        "recent_updates": f"What's new · {APP_VERSION}\nIn private chats, a menu left unused for 10 minutes is now removed along with the command that opened it.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -851,7 +874,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n個別チャットで新しいメニューを開くと、前のメニューは削除されます。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n個別チャットのメニューは、10分間使わないと、開いたときのコマンドと一緒に削除されます。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -1052,7 +1075,7 @@ ADMIN_TEXT = {
     ),
     "invalid_menu": ("無效選單。", "Invalid menu.", "無効なメニューです。", "无效菜单。"),
     "invalid_action": ("無效操作。", "Invalid action.", "無効な操作です。", "无效操作。"),
-    "menu_closed": ("這個選單已關閉，請使用最新的選單。", "This menu is closed. Use the latest one.", "このメニューは閉じられました。最新のメニューを使ってください。", "这个菜单已关闭，请使用最新的菜单。"),
+    "menu_closed": ("這個選單已關閉，請重新開啟。", "This menu is closed. Open it again.", "このメニューは閉じられました。もう一度開いてください。", "这个菜单已关闭，请重新打开。"),
     "private_only": ("管理功能只允許在 Bot 私聊使用。", "Management is available only in a private chat with the bot.", "管理機能は Bot との個別チャットでのみ利用できます。", "管理功能只允许在 Bot 私聊使用。"),
     "owner_only_cookies": ("Cookies 只允許所有者管理。", "Only the owner can manage Cookies.", "Cookies を管理できるのは所有者のみです。", "Cookies 只允许所有者管理。"),
     "admin_only": ("只有管理員可以執行此操作。", "Only administrators can do this.", "この操作は管理者のみ実行できます。", "只有管理员可以执行此操作。"),
@@ -2765,9 +2788,10 @@ class TelegramAPI:
             raise
         return True
 
-    def delete_message(self, chat_id: int, message_id: int) -> None:
+    def delete_messages(self, chat_id: int, message_ids: list[int]) -> None:
+        # Telegram skips messages that no longer exist.
         self.call(
-            "deleteMessage", {"chat_id": chat_id, "message_id": message_id},
+            "deleteMessages", {"chat_id": chat_id, "message_ids": json.dumps(message_ids)},
             timeout=(2, 5), retry_rate_limit=False,
         )
 
@@ -4149,6 +4173,9 @@ class Bot:
         self.started_at = time.time()
         self.last_disk_cleanup = 0.0
         self.menus = MenuHistory(self.acl.path.parent / "menus.json")
+        self.menu_command_id = 0
+        # The menu each chat used last, which owns any pending input.
+        self.last_menus: dict[int, int] = {}
         self.traffic = TrafficWindow(self.acl.path.parent / "traffic.json")
         self.traffic_worker = threading.Thread(target=self.traffic.record, args=(self.stop_event,),
                                                daemon=True, name="traffic-recorder")
@@ -4229,6 +4256,7 @@ class Bot:
                         )
                     offset = next_offset
                     save_update_offset(offset)
+                self.close_idle_menus()
                 self.maybe_send_daily_report()
                 if time.monotonic() - self.last_disk_cleanup >= 3600:
                     cleanup_stale_media()
@@ -4255,32 +4283,40 @@ class Bot:
         self, chat_id: int, text: str, reply_to: int | None,
         keyboard: dict[str, Any], **options: Any,
     ) -> None:
-        """Send a menu, then remove the previous one from the same private chat.
+        """Send a menu that goes away, with its command, once it is left unused.
 
         Notifications are sent directly instead, so they are never removed.
         """
         sent = self.api.send_message(chat_id, text, reply_to, keyboard, **options)
         message_id = sent.get("message_id") if isinstance(sent, dict) else None
-        if type(message_id) is not int or not is_telegram_user_id(chat_id):
-            return  # Group menus are shared, so they stay.
-        for older in self.menus.opened(chat_id, message_id):
-            try:
-                self.action_executor.submit(self._delete_menu, chat_id, older)
-            except RuntimeError:
-                return  # Shutting down; the next menu tries again.
+        # Group menus are shared, so they stay.
+        if type(message_id) is int and is_telegram_user_id(chat_id):
+            self.last_menus[chat_id] = message_id
+            self.menus.opened(chat_id, self.menu_command_id, message_id)
 
-    def _delete_menu(self, chat_id: int, message_id: int) -> None:
+    def close_idle_menus(self) -> None:
+        """Main polling thread only: it owns the pending input state."""
+        for chat_id, command_id, menu_id in self.menus.due():
+            if self.last_menus.get(chat_id) == menu_id:
+                # Without its prompt, the next message must not be taken as input.
+                self.clear_pending_input(chat_id)
+            try:
+                self.action_executor.submit(self._delete_menu, chat_id, command_id, menu_id)
+            except RuntimeError:
+                return  # Shutting down; the next start tries again.
+
+    def _delete_menu(self, chat_id: int, command_id: int, menu_id: int) -> None:
         try:
-            self.api.delete_message(chat_id, message_id)
+            self.api.delete_messages(chat_id, [value for value in (command_id, menu_id) if value])
         except TelegramAPIError as error:
             if error.status_code not in {400, 403}:
                 LOG.warning("Could not delete an old menu: %s", error)
                 return
-            # Already gone, too old, or the bot is blocked: do not try again.
+            # Too old, or the bot is blocked: do not try again.
         except Exception as error:
             LOG.warning("Could not delete an old menu: %s", error)
             return
-        self.menus.deleted(chat_id, message_id)
+        self.menus.closed(chat_id, menu_id)
 
     def _sync_metadata(self) -> None:
         for configure in (self.api.configure_commands, self.api.configure_profile):
@@ -4379,6 +4415,7 @@ class Bot:
     def handle_update(self, update: dict[str, Any]) -> None:
         event = update.get("inline_query") or update.get("callback_query") or update.get("message") or update.get("edited_message") or {}
         user_id = int((event.get("from") or {}).get("id", 0) or 0)
+        self.menu_command_id = 0
         with language_scope(self.acl.language(user_id)):
             self._handle_update(update)
 
@@ -4431,6 +4468,10 @@ class Bot:
 
         if is_admin and text in OWNER_BUTTONS:
             text = OWNER_BUTTONS[text]
+        if "://" not in text and (is_admin or text.startswith("/")):
+            # Commands and management input leave with the menu they open;
+            # links and files never do.
+            self.menu_command_id = message_id
 
         command, _, argument = text.partition(" ")
         command = command.split("@", 1)[0].lower()
@@ -5103,14 +5144,19 @@ class Bot:
 
     def handle_callback(self, callback: dict[str, Any]) -> None:
         user_id = int((callback.get("from") or {}).get("id", 0) or 0)
+        message = callback.get("message") or {}
+        chat_id = int((message.get("chat") or {}).get("id", 0) or 0)
+        menu_id = int(message.get("message_id", 0) or 0)
+        self.last_menus[chat_id] = menu_id
+        self.menus.used(chat_id, menu_id)
         with language_scope(self.acl.language(user_id)):
             try:
                 self._handle_callback(callback)
             except TelegramAPIError as error:
                 if "message to edit not found" not in error.description.lower():
                     raise
-                # The button belonged to a menu that a newer one has replaced,
-                # so the user never saw a prompt it may have started.
+                # The menu was deleted while its button was being pressed, so
+                # the user never saw a prompt it may have started.
                 self.clear_pending_input(user_id)
                 self.api.answer_callback(str(callback.get("id") or ""), admin_text("menu_closed"), alert=True)
 

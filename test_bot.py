@@ -4214,12 +4214,17 @@ class MenuCleanupTests(unittest.TestCase):
         self.store = bot.ACLStore(self.root / "acl.json", 100)
         self.store.add(300)
         self.store.set_language(100, "zh")
+        self.now = 1_000_000
+        clock = patch.object(bot.time, "time", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.api = MagicMock()
-        self.sent = []
+        self.sent = 0
+        self.received = 0
 
-        def send(chat_id, text, *args, **kwargs):
-            self.sent.append((chat_id, text))
-            return {"message_id": 1000 + len(self.sent)}
+        def send(*_args, **_kwargs):
+            self.sent += 1
+            return {"message_id": 1000 + self.sent}
 
         self.api.send_message.side_effect = send
         self.service = self.make_service()
@@ -4233,53 +4238,70 @@ class MenuCleanupTests(unittest.TestCase):
         self.addCleanup(service.inline_executor.shutdown)
         return service
 
-    def message(self, text, user_id=100, chat_id=None, service=None):
-        (service or self.service).handle_update({"message": {
-            "message_id": 7, "from": {"id": user_id}, "chat": {"id": chat_id or user_id}, "text": text,
+    def message(self, text, user_id=100, chat_id=None, **fields):
+        self.received += 1
+        self.service.handle_update({"message": {
+            "message_id": self.received, "from": {"id": user_id}, "chat": {"id": chat_id or user_id},
+            **({"text": text} if text else {}), **fields,
+        }})
+        return self.received
+
+    def press(self, data, menu_id, user_id=100, chat_id=None):
+        self.service.handle_update({"callback_query": {
+            "id": "press", "from": {"id": user_id}, "data": data,
+            "message": {"message_id": menu_id, "chat": {"id": chat_id or user_id}},
         }})
 
-    def deletions(self):
-        return [call.args for call in self.api.delete_message.call_args_list]
+    def deleted_after(self, seconds):
+        """Advance the clock and return what one polling round deletes."""
+        self.now += seconds
+        self.api.delete_messages.reset_mock()
+        self.service.close_idle_menus()
+        return [call.args for call in self.api.delete_messages.call_args_list]
 
-    def test_new_menu_removes_only_the_previous_one_for_every_role(self):
-        for user_id, commands in ((100, ("/start", "/menu", "/status", "/help", "/users", "/cookiemenu")),
-                                  (300, ("/start", "/help", "/menu")), (400, ("/start", "hello"))):
-            with self.subTest(user_id=user_id):
-                self.api.delete_message.reset_mock()
-                first = 1001 + len(self.sent)
-                for command in commands:
-                    self.message(command, user_id)
-                self.assertEqual(self.deletions(), [
-                    (user_id, first + index) for index in range(len(commands) - 1)
-                ])
-
-    def test_previous_menu_is_deleted_only_after_the_new_one_was_sent(self):
+    def test_menu_and_its_command_go_together_after_ten_minutes(self):
         self.message("/start")
-        events = []
-        send = self.api.send_message.side_effect
-        self.api.send_message.side_effect = lambda *a, **k: (events.append("send"), send(*a, **k))[1]
-        self.api.delete_message.side_effect = lambda *a: events.append("delete")
+        self.message("/help", 300)
+        self.message("/start", 400)
+        self.assertEqual(self.deleted_after(300), [])
+        self.message("/menu")  # A newer menu removes nothing early.
+        self.assertEqual(self.deleted_after(299), [])
+        self.assertEqual(self.deleted_after(1), [(100, [1, 1001]), (300, [2, 1002]), (400, [3, 1003])])
+        self.assertEqual(self.deleted_after(299), [])
+        self.assertEqual(self.deleted_after(1), [(100, [4, 1004])])
+        self.assertEqual(self.deleted_after(10_000), [])
+        self.assertEqual(self.service.menus.chats, {})
+
+    def test_pressing_a_button_restarts_the_countdown(self):
         self.message("/menu")
-        self.assertEqual(events, ["send", "delete"])
+        self.message("/menu")
+        self.now += 599
+        self.press("nav:users", 1001)
+        self.assertEqual(self.deleted_after(1), [(100, [2, 1002])])
+        self.assertEqual(self.deleted_after(598), [])
+        self.assertEqual(self.deleted_after(1), [(100, [1, 1001])])
 
-        self.api.delete_message.reset_mock()
-        self.api.send_message.side_effect = RuntimeError("offline")
-        with self.assertRaises(RuntimeError):
-            self.message("/menu")
-        self.api.delete_message.assert_not_called()
+    def test_links_files_and_ordinary_text_are_never_deleted(self):
+        self.message("https://x.com/user/status/1", 400)
+        self.message("hello", 400)
+        self.message("/start https://x.com/user/status/1", 400)
+        self.message("", document={"file_id": "file", "file_size": 1})
+        self.service.pending_user_searches.add(100)
+        self.message("https://x.com/user/status/1")
+        self.assertEqual(self.sent, 5)
+        self.assertEqual(self.deleted_after(600), [
+            (400, [1001]), (400, [1002]), (400, [1003]), (100, [1004]), (100, [1005]),
+        ])
 
-    def test_input_prompts_are_replaced_by_the_next_step(self):
+    def test_management_input_goes_with_the_menu_it_opens(self):
         self.message("/finduser")
         self.message("300")
-        self.assertEqual(self.deletions(), [(100, 1001)])
-        self.message("/cookies")
-        self.service.handle_document(100, 8, 100, {"file_id": "", "file_size": 1})
-        self.assertEqual(self.deletions(), [(100, 1001), (100, 1002), (100, 1003)])
+        self.message("👤 用戶管理")
+        self.assertEqual(self.deleted_after(600), [(100, [1, 1001]), (100, [2, 1002]), (100, [3, 1003])])
 
     def test_group_menus_notices_and_plain_replies_stay(self):
         self.message("/start", 300, -500)
-        self.message("/start", 300, -500)
-        self.message("/start")
+        self.press("public:help", 1001, 300, -500)
         self.message("/id")
         self.message("not a post")
         with patch.object(self.store, "usage_summary", return_value=(0, 0)), \
@@ -4287,83 +4309,114 @@ class MenuCleanupTests(unittest.TestCase):
             self.service._send_daily_report(force=True)
         with patch.object(bot, "cookie_alert_due", return_value=True), patch.object(bot, "record_cookie_alert"):
             self.service.notify_cookie_failure()
-        self.api.delete_message.assert_not_called()
-        self.assertEqual(len(self.sent), 7)
-        self.message("/menu")
-        # Only the menu from /start goes; nothing sent in between is touched.
-        self.assertEqual(self.deletions(), [(100, 1003)])
+        self.assertEqual(self.sent, 5)
+        self.press("nav:users", 1004)
+        self.assertEqual(self.service.menus.chats, {})
+        self.assertEqual(self.deleted_after(10_000), [])
 
-    def test_previous_menu_is_still_known_after_a_restart(self):
+    def test_a_closed_prompt_stops_waiting_for_input(self):
+        self.message("/menu")
+        self.message("/finduser")
+        self.now += 300
+        self.press("nav:users", 1001)
+        self.service.pending_user_searches.add(100)
+        # The unrelated /finduser menu closes first and leaves the input alone.
+        self.assertEqual(self.deleted_after(300), [(100, [2, 1002])])
+        self.assertIn(100, self.service.pending_user_searches)
+        self.assertEqual(self.deleted_after(300), [(100, [1, 1001])])
+        self.assertNotIn(100, self.service.pending_user_searches)
+
+        # A prompt on a notice, which never closes, also keeps its input.
+        self.message("/menu")
+        self.press("nav:users", 5000)
+        self.service.pending_user_searches.add(100)
+        self.assertEqual(self.deleted_after(600), [(100, [3, 1003])])
+        self.assertIn(100, self.service.pending_user_searches)
+
+    def test_countdown_survives_a_restart(self):
         self.message("/start")
-        self.message("/menu", service=self.make_service())
-        self.assertEqual(self.deletions(), [(100, 1001)])
+        self.service = self.make_service()
+        self.assertEqual(self.deleted_after(599), [])
+        self.assertEqual(self.deleted_after(1), [(100, [1, 1001])])
+
+    def test_menus_recorded_by_the_previous_version_are_still_deleted(self):
+        (self.root / "menus.json").write_text(json.dumps({"100": [[77, self.now]]}), encoding="utf-8")
+        self.service = self.make_service()
+        self.assertEqual(self.deleted_after(599), [])
+        self.assertEqual(self.deleted_after(1), [(100, [77])])
 
     def test_temporary_failures_are_retried_and_final_ones_are_not(self):
         cases = (
             (RuntimeError("offline"), True),
-            (bot.TelegramAPIError("deleteMessage", 429, "Too Many Requests"), True),
-            (bot.TelegramAPIError("deleteMessage", 502, "Bad Gateway"), True),
-            (bot.TelegramAPIError("deleteMessage", 400, "message to delete not found"), False),
-            (bot.TelegramAPIError("deleteMessage", 403, "bot was blocked by the user"), False),
+            (bot.TelegramAPIError("deleteMessages", 429, "Too Many Requests"), True),
+            (bot.TelegramAPIError("deleteMessages", 502, "Bad Gateway"), True),
+            (bot.TelegramAPIError("deleteMessages", 400, "message can't be deleted"), False),
+            (bot.TelegramAPIError("deleteMessages", 403, "bot was blocked by the user"), False),
         )
         for error, retried in cases:
-            with self.subTest(error=str(error)):
-                self.message("/start")
-                old = 1000 + len(self.sent)
-                self.api.delete_message.side_effect = error
-                self.message("/start")
-                self.api.delete_message.reset_mock(side_effect=True)
-                self.message("/start")
-                self.assertEqual((100, old) in self.deletions(), retried)
-                self.assertIn((100, old + 1), self.deletions())
-                self.assertEqual([menu[0] for menu in self.service.menus.chats["100"]], [old + 2])
-
-    def test_menus_past_the_telegram_limit_are_forgotten(self):
-        with patch.object(bot.time, "time", return_value=1_000_000):
-            self.service.menus.opened(100, 1)
-            self.service.menus.opened(300, 2)
-        with patch.object(bot.time, "time", return_value=1_000_000 + bot.MENU_DELETE_SECONDS - 1):
-            self.assertEqual(self.service.menus.opened(100, 3), [1])
-        with patch.object(bot.time, "time", return_value=1_000_000 + bot.MENU_DELETE_SECONDS):
-            self.assertEqual(self.service.menus.opened(100, 4), [3])
-        self.assertEqual(set(self.service.menus.chats), {"100"})
+            with self.subTest(error=str(error)), self.assertLogs(bot.LOG, "WARNING") as logs:
+                bot.LOG.warning("start")
+                command = self.message("/start")
+                expected = [(100, [command, 1000 + self.sent])]
+                self.api.delete_messages.side_effect = error
+                self.assertEqual(self.deleted_after(600), expected)
+                self.api.delete_messages.side_effect = None
+                self.assertEqual(self.deleted_after(59), [])
+                self.assertEqual(self.deleted_after(1), expected if retried else [])
+                self.assertEqual(self.service.menus.chats, {})
+                self.assertEqual(len(logs.output), 2 if retried else 1)
 
     def test_damaged_or_unwritable_history_never_blocks_a_menu(self):
         path = self.root / "menus.json"
-        for content in ("", "{", "[]", '{"100": 1}', '{"100": [[1]]}', '{"100": [[true, 2]]}', '{"100": [["1", 2]]}'):
-            with self.subTest(content=content):
-                path.write_text(content, encoding="utf-8")
-                self.assertEqual(bot.MenuHistory(path).chats, {})
-        with patch.object(bot, "atomic_write_text", side_effect=OSError("disk full")):
-            self.service.send_menu(100, "one", 1, {})
-            self.service.send_menu(100, "two", 1, {})
-        self.assertEqual(len(self.sent), 2)
-        self.assertEqual(self.deletions(), [(100, 1001)])
+        with patch.object(bot.LOG, "warning"):
+            for content in ("", "{", "[]", '{"100": 1}', '{"100": [[1]]}', '{"100": [[true, 2]]}',
+                            '{"100": [["1", 2, 3]]}', '{"x": [[1, 2, 3]]}', '{"100": [[1, -2, 3]]}'):
+                with self.subTest(content=content):
+                    path.write_text(content, encoding="utf-8")
+                    self.assertEqual(bot.MenuHistory(path).chats, {})
+            with patch.object(bot, "atomic_write_text", side_effect=OSError("disk full")):
+                self.service.send_menu(100, "one", 1, {})
+                self.assertEqual(self.deleted_after(600), [(100, [1001])])
+
+    def test_shutdown_leaves_the_menu_for_the_next_start(self):
+        self.message("/start")
+        self.service.action_executor.submit.side_effect = RuntimeError("shut down")
+        self.assertEqual(self.deleted_after(600), [])
+        self.service = self.make_service()
+        self.assertEqual(self.deleted_after(60), [(100, [1, 1001])])
 
     def test_button_on_a_removed_menu_explains_itself(self):
-        def press(data):
-            self.service.handle_update({"callback_query": {
-                "id": "press", "from": {"id": 100}, "data": data,
-                "message": {"message_id": 5, "chat": {"id": 100}},
-            }})
-
         self.api.edit_message.side_effect = bot.TelegramAPIError(
             "editMessageText", 400, "Bad Request: message to edit not found")
         self.service.pending_user_searches.add(100)
-        press("nav:users")
-        self.api.answer_callback.assert_called_once_with(
-            "press", "這個選單已關閉，請使用最新的選單。", alert=True)
+        self.press("nav:users", 5)
+        self.api.answer_callback.assert_called_once_with("press", "這個選單已關閉，請重新開啟。", alert=True)
         self.assertNotIn(100, self.service.pending_user_searches)
         self.api.edit_message.side_effect = bot.TelegramAPIError("editMessageText", 400, "Bad Request: chat not found")
         with self.assertRaises(bot.TelegramAPIError):
-            press("nav:users")
+            self.press("nav:users", 5)
 
-    def test_delete_message_uses_a_short_request_without_waiting_for_limits(self):
+    def test_delete_messages_uses_a_short_request_without_waiting_for_limits(self):
         api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
         api.call = MagicMock(return_value=True)
-        api.delete_message(100, 10)
+        api.delete_messages(100, [9, 10])
         api.call.assert_called_once_with(
-            "deleteMessage", {"chat_id": 100, "message_id": 10}, timeout=(2, 5), retry_rate_limit=False)
+            "deleteMessages", {"chat_id": 100, "message_ids": "[9, 10]"}, timeout=(2, 5), retry_rate_limit=False)
+
+    def test_polling_loop_closes_idle_menus(self):
+        def poll(*_args, **_kwargs):
+            self.service.stop()
+            return []
+
+        self.api.call.side_effect = poll
+        with patch.object(self.service, "close_idle_menus") as close, patch.object(bot, "cleanup_stale_media"), \
+                patch.object(bot, "atomic_write_text"), patch.object(bot, "load_update_offset", return_value=0), \
+                patch.object(self.service, "runtime_control_tick", return_value=False), \
+                patch.object(self.service, "maybe_send_daily_report"), \
+                patch.object(self.service, "traffic"), patch.object(self.service, "traffic_worker"), \
+                patch.object(self.service, "metadata_worker"), patch.object(self.service, "workers", []):
+            self.service.start()
+        close.assert_called_once_with()
 
 
 class MenuTests(unittest.TestCase):
