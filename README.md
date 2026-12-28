@@ -1,4 +1,4 @@
-# Telegram X／Twitter 貼文媒體 Bot · v3.16.0
+# Telegram X／Twitter 貼文媒體 Bot · v3.17.0
 
 [中文](#中文) / [日本語](#日本語) / [English](#english)
 
@@ -92,6 +92,8 @@ systemctl status x-tweet-telegram-bot.service --no-pager
 
 用量總覽提供今日、7 日及 30 日統計，按設定的換日時間計算並包含今天；活躍人數跨日去重。每日用量保留 30 天，歷史不足時只計算已記錄的用量。
 
+啟動後及每 24 小時，Bot 會用 `getChat` 檢查名單中的帳號，並移除已註銷者的用戶資料與待審申請；重啟不會提早重新檢查。所有者、管理員、已封鎖及仍有任務的用戶不移除；只是查不到、久未使用或封鎖了 Bot 的用戶也會保留。任何一次查詢因網路或 Telegram 異常失敗時，該輪不移除任何人，一小時後重試。
+
 「運行狀態」顯示 Bot 與下載器最近 24 小時的流量，按分鐘估算，重啟後保留。紀錄不足 24 小時會註明；無法取得時不會用整臺主機的流量代替。此功能需要 systemd 的 `IPAccounting=yes`。
 
 ### 維護與驗證
@@ -110,7 +112,7 @@ sudo bash deploy.sh
 
 本儲存庫不含異機備份系統。`export-access` 可不停機匯出權限與預設額度，不含姓名、語言、用量或憑證。`import-access` 只允許在服務完全停止（`inactive` 或 `failed`，且 `MainPID=0`）時匯入，不覆蓋較新資料。
 
-完整復原還需要環境設定與狀態目錄的備份，內容須來自同一時間點，並保留原檔所有權與權限。不要直接覆寫運行中的資料。程式不會為騰出磁碟空間自動刪除憑證、用戶資料或損壞後保留的復原檔。
+完整復原還需要環境設定與狀態目錄的備份，內容須來自同一時間點，並保留原檔所有權與權限。不要直接覆寫運行中的資料。程式不會為騰出磁碟空間自動刪除憑證、用戶資料或損壞後保留的復原檔；用戶資料只在帳號已註銷時移除。
 
 安裝 `requirements.txt` 中的依賴後，可執行 `python3 -m unittest -q test_bot.py`；測試使用暫存狀態目錄，不會讀寫同一主機上已安裝服務的資料。部署後先檢查服務與狀態，再測試下載；第二行請換成真實公開且含文字與媒體的貼文網址：
 
@@ -211,6 +213,8 @@ DNS・TLS接続を含む各通信は最大60秒です。Telegram へのアップ
 
 利用状況には本日・7日間・30日間の統計を表示します。設定した日付の切り替え時刻を基準に本日を含め、利用者は期間内で重複して数えません。日別使用量は30日分を保存し、履歴が足りない場合は記録済みの使用量のみを集計します。
 
+起動後と24時間ごとに、Bot は `getChat` で一覧のアカウントを確認し、削除済みアカウントのユーザーデータと審査待ちの申請を削除します。再起動しても次の確認は早まりません。所有者、管理者、ブロック中のユーザー、処理が残っているユーザーは対象外です。見つからないだけのユーザー、長期間使っていないユーザー、Bot をブロックしたユーザーも残します。ネットワークや Telegram の異常で一件でも確認に失敗した場合、その回は誰も削除せず、1時間後に再試行します。
+
 「稼働状況」の通信量は Bot とダウンローダーの直近24時間分を、分単位で概算したものです。再起動後も記録を保持し、24時間分に満たない場合はその旨を表示します。取得できない場合にサーバー全体の通信量で代用することはありません。systemd の `IPAccounting=yes` が必要です。
 
 ### 保守と検証
@@ -229,7 +233,7 @@ sudo bash deploy.sh
 
 このリポジトリには、別サーバーへのバックアップ機能は含まれていません。`export-access` は稼働中でも権限と標準上限を出力できますが、名前・言語・使用量・認証情報は含みません。`import-access` はサービスが完全に停止している場合（`inactive` または `failed` で `MainPID=0`）だけ利用でき、新しいデータは上書きしません。
 
-完全な復元には、同じ時点の設定ファイルと状態データのバックアップが必要です。元のファイル所有者と権限も保持してください。稼働中のデータを直接置き換えないでください。容量確保のために認証情報、ユーザーデータ、破損後に残した復旧ファイルを自動削除することはありません。
+完全な復元には、同じ時点の設定ファイルと状態データのバックアップが必要です。元のファイル所有者と権限も保持してください。稼働中のデータを直接置き換えないでください。容量確保のために認証情報、ユーザーデータ、破損後に残した復旧ファイルを自動削除することはありません。ユーザーデータを削除するのは、そのアカウント自体が削除されている場合だけです。
 
 `requirements.txt` の依存パッケージをインストールすると、`python3 -m unittest -q test_bot.py` を実行できます。テストは一時的な状態ディレクトリを使い、同じホストに導入済みのサービスのデータには触れません。導入後はサービスと状態を確認してから、ダウンロードを試します。2行目の URL は本文とメディアを含む実際の公開投稿に置き換えてください。
 
@@ -330,6 +334,8 @@ Delivery is saved after each confirmed batch. After a restart, the bot sends the
 
 Usage overview shows today, 7 days and 30 days, including today and following the configured daily reset time. Active users are counted once per period. Daily totals are kept for 30 days; incomplete history includes only recorded usage.
 
+At startup and then every 24 hours, the bot checks the accounts on its list with `getChat` and removes the user data and pending requests of deleted accounts; a restart does not bring the next check forward. The owner, administrators, blocked users and users with unfinished jobs are kept, as are users who merely cannot be found, have been inactive or have blocked the bot. If any lookup fails because of the network or Telegram, nobody is removed in that round and it is retried an hour later.
+
 Runtime status shows traffic for the bot and its downloaders over the last 24 hours, estimated by minute and retained across restarts. It indicates when less than 24 hours of data are available. If counters are unavailable, it does not substitute server-wide traffic. This requires systemd's `IPAccounting=yes`.
 
 ### Maintain and verify
@@ -348,7 +354,7 @@ Check the service and logs with `systemctl status x-tweet-telegram-bot.service` 
 
 This repository does not include cross-server backups. `export-access` can export permissions and the default quota without stopping the bot, but does not include names, languages, usage or credentials. `import-access` requires the service to be fully stopped (`inactive` or `failed`, with `MainPID=0`) and will not overwrite newer data.
 
-For full recovery, back up environment settings and state from the same point in time, preserving file ownership and permissions. Never overwrite data while the bot is running. Credentials, user data and recovery files kept after corruption are not automatically deleted to reclaim disk space.
+For full recovery, back up environment settings and state from the same point in time, preserving file ownership and permissions. Never overwrite data while the bot is running. Credentials, user data and recovery files kept after corruption are not automatically deleted to reclaim disk space; user data is removed only when its account has been deleted.
 
 Install the dependencies in `requirements.txt`, then run `python3 -m unittest -q test_bot.py`. Tests use a temporary state directory and never touch an installed service's data on the same host. After deployment, check the service and state, then test downloading. Replace the URL on the second line with a real public post containing text and media:
 

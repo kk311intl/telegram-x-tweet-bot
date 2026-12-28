@@ -37,12 +37,14 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.16.0"
+APP_VERSION = "3.17.0"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
 MENU_IDLE_SECONDS = 10 * 60
 MENU_RETRY_SECONDS = 60
+ACCOUNT_CHECK_SECONDS = 24 * 3600
+ACCOUNT_CHECK_RETRY_SECONDS = 3600
 TMP_DIR = STATE_DIR / "tmp"
 COOKIES_PATH = STATE_DIR / "cookies.txt"
 COOKIE_ALERT_PATH = STATE_DIR / "cookie-alert.json"
@@ -733,7 +735,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中的菜单闲置 10 分钟后，会连同打开它的命令一起移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n已注销的 Telegram 账号，其资料会在每天检查时移除。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -780,7 +782,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n私聊中的選單閒置 10 分鐘後，會連同開啟它的指令一起移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n已註銷的 Telegram 帳號，其資料會在每天檢查時移除。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -827,7 +829,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nIn private chats, a menu left unused for 10 minutes is now removed along with the command that opened it.",
+        "recent_updates": f"What's new · {APP_VERSION}\nRecords of deleted Telegram accounts are now removed in a daily check.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -874,7 +876,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n個別チャットのメニューは、10分間使わないと、開いたときのコマンドと一緒に削除されます。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n削除済みの Telegram アカウントのデータは、毎日の確認時に削除されます。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -1176,6 +1178,7 @@ class ACLStore:
             "users": {},
             "pending_applications": {},
             "last_daily_report_date": "",
+            "last_account_check": 0,
             "daily_usage": {},
             "external_access_enabled": True,
             "ordinary_user_cookies_enabled": True,
@@ -1234,6 +1237,9 @@ class ACLStore:
                         "auto_approve_enabled"):
             if setting in raw and type(raw[setting]) is not bool:
                 raise ValueError(f"invalid ACL boolean: {setting}")
+        last_account_check = raw.get("last_account_check", 0)
+        if type(last_account_check) is not int or last_account_check < 0:
+            raise ValueError("invalid account check timestamp")
         daily_usage = raw.get("daily_usage", {})
         if not isinstance(daily_usage, dict) or len(daily_usage) > 30:
             raise ValueError("invalid daily usage history")
@@ -1250,6 +1256,7 @@ class ACLStore:
             "users": users,
             "pending_applications": pending,
             "last_daily_report_date": str(raw.get("last_daily_report_date") or ""),
+            "last_account_check": last_account_check,
             "daily_usage": daily_usage,
             "external_access_enabled": bool(raw.get("external_access_enabled", True)),
             "ordinary_user_cookies_enabled": bool(
@@ -1821,6 +1828,32 @@ class ACLStore:
                 current, BOT_TIMEZONE
             ).strftime("%Y-%m-%d")
             self._save()
+
+    def account_check_due(self) -> bool:
+        # A clock that moved back must not postpone the next check.
+        return not 0 <= time.time() - self.data["last_account_check"] < ACCOUNT_CHECK_SECONDS
+
+    def removable_users(self) -> list[int]:
+        """Users whose record may go: never the owner, administrators or blocks."""
+        with self.lock:
+            return self._removable_users()
+
+    def _removable_users(self) -> list[int]:
+        busy = {job[2] for job in self.data["pending_jobs"].values()}
+        users = ((int(key), record.get("quota", 0)) for key, record in self.data["users"].items())
+        return [user_id for user_id, quota in users
+                if quota is not None and quota >= 0 and user_id != self.owner_id and user_id not in busy]
+
+    def finish_account_check(self, deleted: list[int]) -> int:
+        """Drop deleted accounts that are still removable and record the check."""
+        with self.lock:
+            removed = {str(user_id) for user_id in self._removable_users()} & set(map(str, deleted))
+            # Replaced, not changed in place: the polling thread may be listing them.
+            for field in ("users", "pending_applications"):
+                self.data[field] = {key: value for key, value in self.data[field].items() if key not in removed}
+            self.data["last_account_check"] = int(time.time())
+            self._save()
+            return len(removed)
 
     def usage_summary(self, usage_date: str) -> tuple[int, int]:
         with self.lock:
@@ -2758,6 +2791,18 @@ class TelegramAPI:
             data["parse_mode"] = parse_mode
         options = {"timeout": timeout, "retry_rate_limit": False} if timeout else {}
         return self.call("sendMessage", data, **options)
+
+    def account_deleted(self, user_id: int) -> bool:
+        """Telegram keeps a deleted account's ID but returns an empty name."""
+        try:
+            chat = self.call("getChat", {"chat_id": user_id}, timeout=(5, 10))
+        except TelegramAPIError as error:
+            if error.status_code in {400, 403}:
+                return False  # Unreachable is not proof of deletion.
+            raise
+        return (isinstance(chat, dict) and chat.get("type") == "private"
+                and chat.get("first_name") == ""
+                and not chat.get("last_name") and not chat.get("username"))
 
     def edit_message(
         self,
@@ -4176,6 +4221,8 @@ class Bot:
         self.menu_command_id = 0
         # The menu each chat used last, which owns any pending input.
         self.last_menus: dict[int, int] = {}
+        self.account_worker: threading.Thread | None = None
+        self.account_retry_at = 0.0
         self.traffic = TrafficWindow(self.acl.path.parent / "traffic.json")
         self.traffic_worker = threading.Thread(target=self.traffic.record, args=(self.stop_event,),
                                                daemon=True, name="traffic-recorder")
@@ -4258,6 +4305,7 @@ class Bot:
                     save_update_offset(offset)
                 self.close_idle_menus()
                 self.maybe_send_daily_report()
+                self.maybe_check_accounts()
                 if time.monotonic() - self.last_disk_cleanup >= 3600:
                     cleanup_stale_media()
                     self.last_disk_cleanup = time.monotonic()
@@ -4317,6 +4365,35 @@ class Bot:
             LOG.warning("Could not delete an old menu: %s", error)
             return
         self.menus.closed(chat_id, menu_id)
+
+    def maybe_check_accounts(self) -> None:
+        if ((self.account_worker is not None and self.account_worker.is_alive())
+                or time.monotonic() < self.account_retry_at
+                or not self.acl.owner_id or not self.acl.account_check_due()):
+            return
+        self.account_worker = threading.Thread(target=self._remove_deleted_accounts,
+                                               daemon=True, name="account-check")
+        self.account_worker.start()
+
+    def _remove_deleted_accounts(self) -> None:
+        try:
+            # The owner certainly exists, so an empty name here means Telegram's
+            # answers cannot be trusted right now.
+            if self.api.account_deleted(self.acl.owner_id):
+                raise RuntimeError("Telegram returned no name for the owner")
+            users = self.acl.removable_users()
+            deleted = []
+            for user_id in users:
+                if self.stop_event.wait(0.1):
+                    return  # The next start checks again.
+                if self.api.account_deleted(user_id):
+                    deleted.append(user_id)
+            removed = self.acl.finish_account_check(deleted)
+            LOG.info("Account check finished: checked=%s removed=%s", len(users), removed)
+        except Exception as error:
+            # Nothing is removed unless every account was checked.
+            self.account_retry_at = time.monotonic() + ACCOUNT_CHECK_RETRY_SECONDS
+            LOG.warning("Account check failed; retrying later: %s", error)
 
     def _sync_metadata(self) -> None:
         for configure in (self.api.configure_commands, self.api.configure_profile):

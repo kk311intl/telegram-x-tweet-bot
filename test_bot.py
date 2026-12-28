@@ -4419,6 +4419,171 @@ class MenuCleanupTests(unittest.TestCase):
         close.assert_called_once_with()
 
 
+class AccountCheckTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "acl.json"
+        self.store = bot.ACLStore(self.path, 100)
+        for user_id in (300, 400):
+            self.store.add(user_id)
+        self.now = 1_000_000
+        self.ticks = 5_000
+        for name, value in (("time", lambda: self.now), ("monotonic", lambda: self.ticks)):
+            clock = patch.object(bot.time, name, side_effect=value)
+            clock.start()
+            self.addCleanup(clock.stop)
+        self.deleted = {300}
+        self.api = MagicMock()
+        self.api.account_deleted.side_effect = lambda user_id: user_id in self.deleted
+        self.service = self.make_service()
+
+    def make_service(self):
+        service = bot.Bot(self.api, self.store)
+        service.stop_event = MagicMock()
+        service.stop_event.wait.return_value = False
+        self.addCleanup(service.inline_executor.shutdown)
+        self.addCleanup(service.action_executor.shutdown)
+        return service
+
+    def check(self):
+        """Run one polling round and return the accounts it looked up."""
+        self.api.account_deleted.reset_mock()
+        self.service.maybe_check_accounts()
+        if self.service.account_worker is not None:
+            self.service.account_worker.join(10)
+        return [call.args[0] for call in self.api.account_deleted.call_args_list]
+
+    def users(self):
+        return set(json.loads(self.path.read_text(encoding="utf-8"))["users"])
+
+    def test_deleted_accounts_go_at_startup_and_then_every_day(self):
+        self.assertEqual(self.check(), [100, 300, 400])
+        self.assertEqual(self.users(), {"100", "400"})
+        self.deleted.add(400)
+        self.now += bot.ACCOUNT_CHECK_SECONDS - 1
+        self.assertEqual(self.check(), [])
+        # A restart keeps the schedule.
+        self.store = bot.ACLStore(self.path)
+        self.service = self.make_service()
+        self.assertEqual(self.check(), [])
+        self.now += 1
+        self.assertEqual(self.check(), [100, 400])
+        self.assertEqual(self.users(), {"100"})
+
+    def test_clock_moved_back_does_not_postpone_the_check(self):
+        self.check()
+        self.now -= 10 * bot.ACCOUNT_CHECK_SECONDS
+        self.assertEqual(self.check(), [100, 400])
+
+    def test_privileged_blocked_and_busy_users_are_kept(self):
+        self.store.set_quota(500, None)
+        self.store.set_quota(600, -1)
+        self.store.add(700)
+        self.assertTrue(self.store.consume(700, job=(700, 1, 700, "https://x.com/example/status/123"))[0])
+        self.store.request_access(800)
+        self.deleted = {300, 500, 600, 700, 800}
+        self.assertEqual(self.check(), [100, 300, 400, 800])
+        self.assertEqual(self.users(), {"100", "400", "500", "600", "700"})
+        self.assertEqual(self.store.pending(), [])
+
+    def test_a_user_promoted_during_the_check_is_kept(self):
+        def look_up(user_id):
+            if user_id == 400:
+                self.store.set_quota(300, None)
+            return user_id == 300
+
+        self.api.account_deleted.side_effect = look_up
+        self.check()
+        self.assertEqual(self.users(), {"100", "300", "400"})
+
+    def test_any_failed_lookup_removes_nobody_and_waits_an_hour(self):
+        def look_up(user_id):
+            if user_id == 400:
+                raise RuntimeError("Telegram getChat request failed")
+            return user_id == 300
+
+        self.api.account_deleted.side_effect = look_up
+        with self.assertLogs(bot.LOG, level="WARNING"):
+            self.assertEqual(self.check(), [100, 300, 400])
+        self.assertEqual(self.users(), {"100", "300", "400"})
+        self.api.account_deleted.side_effect = lambda user_id: user_id == 300
+        self.ticks += bot.ACCOUNT_CHECK_RETRY_SECONDS - 1
+        self.assertEqual(self.check(), [])
+        self.ticks += 1
+        self.assertEqual(self.check(), [100, 300, 400])
+        self.assertEqual(self.users(), {"100", "400"})
+
+    def test_a_nameless_owner_means_the_answers_cannot_be_trusted(self):
+        self.deleted = {100, 300, 400}
+        with self.assertLogs(bot.LOG, level="WARNING"):
+            self.assertEqual(self.check(), [100])
+        self.assertEqual(self.users(), {"100", "300", "400"})
+
+    def test_stopping_ends_the_check_without_removing_anyone(self):
+        self.service.stop_event.wait.return_value = True
+        self.assertEqual(self.check(), [100])
+        self.assertEqual(self.users(), {"100", "300", "400"})
+        self.assertTrue(self.store.account_check_due())
+
+    def test_listing_users_is_not_disturbed_by_a_removal(self):
+        listing = iter(self.store.data["users"].items())
+        next(listing)
+        self.check()
+        self.assertEqual(len(list(listing)), 2)
+
+    def test_only_an_empty_name_counts_as_deleted(self):
+        api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
+        cases = (
+            ({"id": 300, "type": "private", "first_name": ""}, True),
+            ({"id": 300, "type": "private", "first_name": "", "photo": {}}, True),
+            ({"id": 300, "type": "private", "first_name": "A"}, False),
+            ({"id": 300, "type": "private", "first_name": "", "username": "a"}, False),
+            ({"id": 300, "type": "private", "first_name": "", "last_name": "A"}, False),
+            ({"id": 300, "type": "private"}, False),
+            ({"id": 300, "type": "group", "first_name": ""}, False),
+            (True, False),
+        )
+        for chat, expected in cases:
+            with self.subTest(chat=chat):
+                api.call = MagicMock(return_value=chat)
+                self.assertIs(api.account_deleted(300), expected)
+                api.call.assert_called_once_with("getChat", {"chat_id": 300}, timeout=(5, 10))
+
+    def test_unreachable_accounts_are_kept_and_other_failures_stop_the_check(self):
+        api = bot.TelegramAPI("12345678:test-token-value-for-unit-tests")
+        for status in (400, 403):
+            api.call = MagicMock(side_effect=bot.TelegramAPIError("getChat", status, "Bad Request: chat not found"))
+            self.assertIs(api.account_deleted(300), False)
+        for error in (bot.TelegramAPIError("getChat", 429), bot.TelegramAPIError("getChat", 401), RuntimeError("cut")):
+            api.call = MagicMock(side_effect=error)
+            with self.assertRaises(RuntimeError):
+                api.account_deleted(300)
+
+    def test_invalid_check_time_is_rejected(self):
+        for value in (-1, True, "1", 1.5):
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+            state["last_account_check"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.store._apply_state(state, 0)
+
+    def test_polling_loop_checks_accounts(self):
+        def poll(*_args, **_kwargs):
+            self.service.stop_event.is_set.return_value = True
+            return []
+
+        self.service.stop_event.is_set.return_value = False
+        self.api.call.side_effect = poll
+        with patch.object(self.service, "maybe_check_accounts") as check, patch.object(bot, "cleanup_stale_media"), \
+                patch.object(bot, "atomic_write_text"), patch.object(bot, "load_update_offset", return_value=0), \
+                patch.object(self.service, "runtime_control_tick", return_value=False), \
+                patch.object(self.service, "maybe_send_daily_report"), \
+                patch.object(self.service, "traffic"), patch.object(self.service, "traffic_worker"), \
+                patch.object(self.service, "metadata_worker"), patch.object(self.service, "workers", []):
+            self.service.start()
+        check.assert_called_once_with()
+
+
 class MenuTests(unittest.TestCase):
     def test_back_buttons_are_brief_localized_and_keep_their_destinations(self):
         for language in bot.PUBLIC_TEXT:
