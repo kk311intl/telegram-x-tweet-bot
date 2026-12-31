@@ -4487,6 +4487,53 @@ class AccountCheckTests(unittest.TestCase):
         self.assertEqual(self.users(), {"100", "400", "500", "600", "700"})
         self.assertEqual(self.store.pending(), [])
 
+    def add_initialized(self, user_id, seen, changed):
+        """Ages are in seconds before the current test time."""
+        self.store.remove(user_id)
+        self.store.data["users"][str(user_id)].update(
+            last_seen=self.now - seen, quota_updated_at=(self.now - changed) * 10**9)
+
+    def test_initialized_users_go_after_a_week(self):
+        week = bot.INITIALIZED_USER_SECONDS
+        self.deleted = {506}
+        self.add_initialized(501, week + 1, week + 1)
+        self.add_initialized(502, week, week + 1)  # Came back in time.
+        self.add_initialized(503, week + 1, week)  # Became initialized later.
+        self.add_initialized(504, week + 1, week + 1)
+        self.store.request_access(504)
+        self.add_initialized(505, week + 1, week + 1)
+        self.store.data["users"]["505"].pop("last_seen")
+        self.add_initialized(506, week + 1, week + 1)
+        for user_id, quota in ((600, -1), (700, None), (800, 1)):
+            self.store.set_quota(user_id, quota)
+            self.store.data["users"][str(user_id)].update(last_seen=1, quota_updated_at=1)
+        with self.assertLogs(bot.LOG, level="INFO") as logs:
+            self.check()
+        self.assertEqual(self.users(), {"100", "300", "400", "502", "503", "504", "600", "700", "800"})
+        self.assertIn("removed=1 expired=2", logs.output[0])
+
+    def test_an_initialized_user_who_returns_during_the_check_is_kept(self):
+        week = bot.INITIALIZED_USER_SECONDS
+        self.add_initialized(501, week + 1, week + 1)
+
+        def look_up(user_id):
+            if user_id == 501:
+                self.store.observe({"id": 501, "first_name": "A"})
+            return False
+
+        self.api.account_deleted.side_effect = look_up
+        self.check()
+        self.assertIn("501", self.users())
+
+    def test_a_removed_initialized_user_can_start_again(self):
+        week = bot.INITIALIZED_USER_SECONDS
+        self.add_initialized(501, week + 1, week + 1)
+        self.check()
+        self.assertNotIn("501", self.users())
+        self.store.observe({"id": 501, "first_name": "A"})
+        self.assertEqual(self.store.quota(501), 0)
+        self.assertEqual(self.store.data["users"]["501"]["last_seen"], self.now)
+
     def test_a_user_promoted_during_the_check_is_kept(self):
         def look_up(user_id):
             if user_id == 400:

@@ -37,7 +37,7 @@ from urllib3.exceptions import HTTPError as StreamHTTPError
 
 
 APP_NAME = "x-tweet-telegram-bot"
-APP_VERSION = "3.17.0"
+APP_VERSION = "3.18.0"
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/var/lib/x-tweet-telegram-bot"))
 ACL_PATH = STATE_DIR / "acl.json"
 UPDATE_OFFSET_PATH = STATE_DIR / "update-offset.json"
@@ -45,6 +45,7 @@ MENU_IDLE_SECONDS = 10 * 60
 MENU_RETRY_SECONDS = 60
 ACCOUNT_CHECK_SECONDS = 24 * 3600
 ACCOUNT_CHECK_RETRY_SECONDS = 3600
+INITIALIZED_USER_SECONDS = 7 * 24 * 3600
 TMP_DIR = STATE_DIR / "tmp"
 COOKIES_PATH = STATE_DIR / "cookies.txt"
 COOKIE_ALERT_PATH = STATE_DIR / "cookie-alert.json"
@@ -735,7 +736,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 节日彩蛋：{state}",
         "enabled": "开",
         "disabled": "关",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n已注销的 Telegram 账号，其资料会在每天检查时移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n未获取使用权限且超过 7 天没有使用的账号，其资料会在每天检查时移除。",
         "feedback": "💬 问题反馈",
         "choose_language": "请选择语言。",
         "back": "↩️ 返回",
@@ -782,7 +783,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 節日彩蛋：{state}",
         "enabled": "開",
         "disabled": "關",
-        "recent_updates": f"最近更新 · {APP_VERSION}\n已註銷的 Telegram 帳號，其資料會在每天檢查時移除。",
+        "recent_updates": f"最近更新 · {APP_VERSION}\n未取得使用權限且超過 7 天沒有使用的帳號，其資料會在每天檢查時移除。",
         "feedback": "💬 問題反饋",
         "choose_language": "請選擇語言。",
         "back": "↩️ 返回",
@@ -829,7 +830,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 Holiday reactions: {state}",
         "enabled": "On",
         "disabled": "Off",
-        "recent_updates": f"What's new · {APP_VERSION}\nRecords of deleted Telegram accounts are now removed in a daily check.",
+        "recent_updates": f"What's new · {APP_VERSION}\nRecords of accounts without access that have been inactive for more than 7 days are now removed in a daily check.",
         "feedback": "💬 Feedback",
         "choose_language": "Choose a language.",
         "back": "↩️ Back",
@@ -876,7 +877,7 @@ PUBLIC_TEXT = {
         "holiday_toggle": "🎉 季節のリアクション：{state}",
         "enabled": "オン",
         "disabled": "オフ",
-        "recent_updates": f"最近の更新 · {APP_VERSION}\n削除済みの Telegram アカウントのデータは、毎日の確認時に削除されます。",
+        "recent_updates": f"最近の更新 · {APP_VERSION}\n利用許可がなく、7日を超えて使われていないアカウントのデータは、毎日の確認時に削除されます。",
         "feedback": "💬 問い合わせ",
         "choose_language": "言語を選択してください。",
         "back": "↩️ 戻る",
@@ -1844,16 +1845,27 @@ class ACLStore:
         return [user_id for user_id, quota in users
                 if quota is not None and quota >= 0 and user_id != self.owner_id and user_id not in busy]
 
-    def finish_account_check(self, deleted: list[int]) -> int:
-        """Drop deleted accounts that are still removable and record the check."""
+    def _expired_initialized_users(self) -> set[str]:
+        """Users without access who neither appeared nor changed for a week."""
+        limit = time.time() - INITIALIZED_USER_SECONDS
+        users = ((key, self.data["users"][key]) for key in map(str, self._removable_users())
+                 if key not in self.data["pending_applications"])
+        return {key for key, record in users
+                if record.get("quota", 0) == 0 and record.get("last_seen", 0) < limit
+                and record.get("quota_updated_at", 0) / 1e9 < limit}
+
+    def finish_account_check(self, deleted: list[int]) -> tuple[int, int]:
+        """Drop deleted accounts and expired initialized users, then record the check."""
         with self.lock:
-            removed = {str(user_id) for user_id in self._removable_users()} & set(map(str, deleted))
+            closed = {str(user_id) for user_id in self._removable_users()} & set(map(str, deleted))
+            expired = self._expired_initialized_users() - closed
+            removed = closed | expired
             # Replaced, not changed in place: the polling thread may be listing them.
             for field in ("users", "pending_applications"):
                 self.data[field] = {key: value for key, value in self.data[field].items() if key not in removed}
             self.data["last_account_check"] = int(time.time())
             self._save()
-            return len(removed)
+            return len(closed), len(expired)
 
     def usage_summary(self, usage_date: str) -> tuple[int, int]:
         with self.lock:
@@ -4388,8 +4400,8 @@ class Bot:
                     return  # The next start checks again.
                 if self.api.account_deleted(user_id):
                     deleted.append(user_id)
-            removed = self.acl.finish_account_check(deleted)
-            LOG.info("Account check finished: checked=%s removed=%s", len(users), removed)
+            closed, expired = self.acl.finish_account_check(deleted)
+            LOG.info("Account check finished: checked=%s removed=%s expired=%s", len(users), closed, expired)
         except Exception as error:
             # Nothing is removed unless every account was checked.
             self.account_retry_at = time.monotonic() + ACCOUNT_CHECK_RETRY_SECONDS
